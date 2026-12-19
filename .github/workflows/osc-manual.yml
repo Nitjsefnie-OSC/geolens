@@ -3,14 +3,14 @@
 # Jobs kept (verbatim, except the two sanctioned adaptations:
 # checkout pinned to ${{ inputs.target_ref }}, and the inserted
 # Provenance step):
-#   - changes
 #   - pre-commit
-#   - backend-lint [keeps its own if: (needs.changes.outputs.backend == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
-#   - backend-test [keeps its own if: (needs.changes.outputs.backend == 'true' || needs.changes.outputs.alembic == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - backend-lint [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - backend-test [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
 #   - backend-coverage
-#   - frontend-lint [keeps its own if: (needs.changes.outputs.frontend == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
-#   - frontend-test [keeps its own if: (needs.changes.outputs.frontend == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
-#   - cli-test [keeps its own if: (needs.changes.outputs.cli == 'true' || needs.changes.outputs.backend == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - frontend-lint [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - frontend-test [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - cli-test [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+# Ungated (not emitted; needs edges dropped, needs.<job>.outputs.* in if: read as 'true'): changes
 # DELIBERATELY EXCLUDED (loud):
 #   - cancel-superseded-queue-runs: not in the keep list
 #   - installer-test: not in the keep list
@@ -54,297 +54,6 @@ concurrency:
   group: osc-manual-${{ github.repository }}-${{ inputs.target_ref }}
   cancel-in-progress: true
 jobs:
-  changes:
-    name: Detect Changes
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      queue_verified: ${{ steps.queue.outputs.verified }}
-      backend: ${{ steps.filter.outputs.backend }}
-      frontend: ${{ steps.filter.outputs.frontend }}
-      e2e: ${{ steps.filter.outputs.e2e }}
-      cli: ${{ steps.filter.outputs.cli }}
-      mcp: ${{ steps.filter.outputs.mcp }}
-      sdks: ${{ steps.filter.outputs.sdks }}
-      alembic: ${{ steps.filter.outputs.alembic }}
-      compat: ${{ steps.filter.outputs.compat }}
-      installer: ${{ steps.filter.outputs.installer }}
-      backup: ${{ steps.filter.outputs.backup }}
-      monitoring: ${{ steps.filter.outputs.monitoring }}
-      database_import: ${{ steps.filter.outputs.database_import }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ inputs.target_ref }}
-        fetch-depth: 2
-        persist-credentials: false
-    - name: Provenance
-      shell: bash
-      run: |
-        set -euo pipefail
-        echo "tested_target_ref=${{ inputs.target_ref }}"
-        checked_out_sha="$(git rev-parse HEAD)"
-        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
-          exit 1
-        fi
-        printf 'checked-out SHA: %s\n' "$checked_out_sha"
-    - name: Find a passing merge-queue run for this commit
-      id: queue
-      if: github.event_name == 'push'
-      timeout-minutes: 2
-      continue-on-error: true
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -u
-        count="$(gh api -X GET \
-          "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=merge_group&status=success&head_sha=${GITHUB_SHA}" \
-          --jq '.total_count')" || count=0
-        if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
-          echo "A merge-queue run passed on ${GITHUB_SHA}; the gated jobs skip."
-          echo "verified=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "No passing merge-queue run for ${GITHUB_SHA}; running the full matrix."
-        fi
-    - name: Resolve the PR diff base
-      id: diffbase
-      if: github.event_name == 'pull_request'
-      run: |
-        set -euo pipefail
-        base="$(git rev-parse HEAD^1)"
-        echo "Diffing against first parent of the merge ref: $base"
-        echo "sha=$base" >> "$GITHUB_OUTPUT"
-    - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
-      id: filter
-      if: github.event_name != 'merge_group' && github.event_name != 'push'
-      with:
-        token: ''
-        base: ${{ steps.diffbase.outputs.sha }}
-        filters: "backend:\n  - 'backend/**'\n  - 'docker-compose*.yml'\n  - 'Dockerfile*'\n\
-          \  # Files the backend introspection tests (test_phase_27*) assert\n  #\
-          \ against \u2014 a change here can break Backend Tests, so they must\n \
-          \ # run on PRs that touch these even with no backend/** change.\n  - 'README.md'\n\
-          \  - 'frontend/README.md'\n  - 'CHANGELOG.md'\n  - '.env.example'\n  - '.dockerignore'\n\
-          \  - 'db/**'\n  # test_audit_retention_script.py runs this script for real\
-          \ against\n  # a throwaway database. Editing the script without re-running\
-          \ its\n  # only gate is exactly the regression it exists to catch. The same\n\
-          \  # test asserts audit-archives/ stays gitignored, so a\n  # .gitignore-only\
-          \ PR must run Backend Tests too.\n  - 'scripts/audit_retention.sh'\n  #\
-          \ Dependency policy tests read both scripts, the root tooling\n  # lock\
-          \ and every external action reference.\n  - 'scripts/audit_python.py'\n\
-          \  - 'scripts/check_prod_compose.py'\n  - 'scripts/check_version_coherence.py'\n\
-          \  - 'scripts/release_images.py'\n  - 'scripts/release_tag.py'\n  - 'package.json'\n\
-          \  - 'package-lock.json'\n  - '.github/workflows/*.y*ml'\n  - '.github/actions/setup-browser/**'\n\
-          \  # test_check_suppressed_alerts.py imports this script.\n  - 'scripts/check_suppressed_alerts.py'\n\
-          \  # test_frontend_dev_entrypoint.py runs this script against a stub npm.\n\
-          \  - 'frontend/docker-dev-entrypoint.sh'\n  # The same tests run the dev\
-          \ readiness check and assert the builder\n  # module it loads still exists.\n\
-          \  - 'frontend/scripts/dev-readiness.mjs'\n  - 'frontend/src/components/builder/BuilderMap.tsx'\n\
-          \  # test_manifest_response_links.py checks the dataset and map links\n\
-          \  # against the app's routes.\n  - 'frontend/src/App.tsx'\n  # Decides\
-          \ which test files each Backend Tests shard runs; a PR\n  # touching only\
-          \ it must exercise the sharded run.\n  - 'scripts/ci_backend_shards.py'\n\
-          \  - 'scripts/ci_backend_timings.json'\n  # test_sdks_round_trip.py asserts\
-          \ the generated\n  # SDK carries no unguarded optional-body emission, which\
-          \ is what\n  # this script produces during `make sdks`. A PR editing only\
-          \ the\n  # script would otherwise skip Backend Tests and never run the\n\
-          \  # assertion that says whether it still works.\n  - 'scripts/fix_sdk_optional_body.py'\n\
-          \  # test_sdks_round_trip.py checks that every anonymous-capable\n  # operation\
-          \ accepts a plain Client, which this script produces.\n  - 'scripts/fix_sdk_anonymous_client.py'\n\
-          \  # The SDK's hand-maintained modules (auth.py, cog_download.py) are\n\
-          \  # tested only in test_sdks_round_trip.py and change without backend/**.\n\
-          \  - 'sdks/python/geolens/*.py'\n  # test_seed_showcase_pins_1607.py imports\
-          \ this seeder\n  # and walks its AST to prove every builder routes its map-exists\n\
-          \  # check through _keep_existing_map, so the maps geolens-examples\n  #\
-          \ links by UUID survive --force. A seeder-only PR that skipped\n  # Backend\
-          \ Tests would drop the pin with the gate showing green.\n  - 'scripts/seed-showcase.py'\n\
-          \  # test_prepare_showcase_tiles3d.py imports this script.\n  - 'scripts/prepare-showcase-tiles3d.py'\n\
-          \  # test_benchmark_shard_capacity_report.py imports this script.\n  - 'scripts/benchmark-shard-capacity.py'\n\
-          \  - '.gitignore'\n  # Frontend files that backend parity/drift tests read\
-          \ by literal\n  # path (fe-sdk type drift, basemap/capability/paint-key\
-          \ drift,\n  # nginx/CSP/Dockerfile regressions). Specific files only \u2014\
-          \ NOT\n  # frontend/src/** \u2014 so ordinary frontend PRs stay backend-skipped.\n\
-          \  - 'frontend/nginx.conf'\n  # frontend/Dockerfile does not exist (test_phase_272_dockerfile.py\n\
-          \  # keeps it deleted), and a dead glob is silent in both directions.\n\
-          \  - 'frontend/Dockerfile.dev'\n  - 'frontend/docker-entrypoint.sh'\n  -\
-          \ 'frontend/index.html'\n  - 'frontend/public/llms.txt'\n  - 'frontend/public/theme-init.js'\n\
-          \  - 'frontend/src/types/api.ts'\n  - 'frontend/src/lib/basemap-utils.ts'\n\
-          \  - 'frontend/src/lib/capabilities.ts'\n  - 'frontend/src/lib/__tests__/record-type-capabilities.cases.json'\n\
-          \  - 'frontend/src/components/builder/layer-adapters/shared.ts'\n  # More\
-          \ frontend files that backend parity gates read by literal\n  # path. Without\
-          \ them a PR editing only AuditLogViewer.tsx skips\n  # Backend Tests, and\
-          \ the audit-action parity gate reads as green\n  # without having run. test_ci_alembic_filter_paths.py\
-          \ fails when\n  # a backend test names a scripts/, frontend/ or e2e/ file\
-          \ this\n  # list misses. Files a test only mentions in prose sit in that\n\
-          \  # test's allowlist instead, so editing them skips the shards.\n  - 'frontend/src/components/admin/AuditLogViewer.tsx'\n\
-          \  - 'frontend/src/lib/__tests__/public-app-url-shape.cases.json'\n  - 'frontend/src/lib/error-map.ts'\n\
-          \  # test_job_failure_codes.py reads this by literal path (the\n  # fixed-failure-code\
-          \ to translation-key table); a\n  # frontend-only edit here must still run\
-          \ Backend Tests.\n  - 'frontend/src/lib/failure-reason.ts'\n  # test_settings_key_drift.py\
-          \ reads these by\n  # literal path (the settings-key subset guard: frontend_keys\n\
-          \  # is a subset of backend registry keys) and\n  # test_iso_option_drift.py\
-          \ reads iso-constants.ts (the ISO\n  # dropdown-option subset guard).\n\
-          \  - 'frontend/src/api/settings.ts'\n  - 'frontend/src/components/admin/settings/Settings*Tab.tsx'\n\
-          \  - 'frontend/src/lib/iso-constants.ts'\n  # test_embed_framing_csp.py::test_e2e_sec_audit_s08_skips_when_no_share_token\n\
-          \  # reads this spec by literal path to pin the S08 test block; the\n  #\
-          \ 'e2e' filter alone does not trigger Backend Tests.\n  - 'e2e/sec-audit.spec.ts'\n\
-          \  # test_seed_showcase_pins_1607.py checks these map names against\n  #\
-          \ the seeder.\n  - 'e2e/showcase-smoke-shared.ts'\n  # repo-root scripts\
-          \ that backend tests read by literal\n  # path. Without them, a change to\
-          \ backup-entrypoint.sh would skip its\n  # own regression test (test_backup_staging_tar_skew.py):\
-          \ the backup\n  # filter covers the script, but nothing else pulls in the\
-          \ backend\n  # suite that asserts against it.\n  # backend/scripts/* needs\
-          \ no entry here; backend/** covers it.\n  # test_ci_alembic_filter_paths.py\
-          \ enforces both directions.\n  - 'scripts/backup-entrypoint.sh'\n  - 'scripts/init-db.sh'\n\
-          \  - 'scripts/lib/configure-runtime-db-role.sh'\n  - 'scripts/lib/common.sh'\n\
-          \  # Read by literal path in\n  # test_audit_1798_runbook_shell_sourcing.py,\
-          \ which asserts this\n  # wrapper exists, is executable, and calls get_env_value.\n\
-          \  - 'scripts/env-value.sh'\n  # test_compose_db_healthcheck.py reads its\
-          \ db healthcheck.\n  - 'scripts/tests/ci-restore-db.compose.yml'\n  # test_alert_rules.py\
-          \ reads both of these by literal\n  # path \u2014 it checks the alert rules'\
-          \ handler selectors against the\n  # app's real route table, and that every\
-          \ rule has a promtool case.\n  # Without this, an alerts-only PR skips the\
-          \ only gate that would\n  # catch a selector matching nothing.\n  - 'infra/monitoring/alerts.yml'\n\
-          \  - 'infra/monitoring/alerts.test.yml'\n  # test_alert_rules.py reads this\
-          \ one by literal path\n  # too -- it checks that the worker scrape job discovers\
-          \ every\n  # replica, because the job counters live in the process that\
-          \ did\n  # the work and an unscraped replica is invisible.\n  - 'infra/monitoring/prometheus.yml'\n\
-          \  # The dashboard too, for the other half of\n  # that -- once discovery\
-          \ finds every replica, a panel reading a\n  # per-replica job series without\
-          \ an aggregator draws one partial\n  # line per replica.\n  - 'infra/monitoring/grafana-dashboard.json'\n\
-          \  # A change to this workflow can alter HOW Backend Tests\n  # runs (e.g.\
-          \ the -n4 parallelization / coverage core), so the suite\n  # must run on\
-          \ PRs that touch it \u2014 otherwise CI-config changes ship\n  # unvalidated\
-          \ by the very tests they configure.\n  - '.github/workflows/ci.yml'\n  #\
-          \ test_release_dispatch_targets_1609.py reads\n  # release.yml by literal\
-          \ path and asserts both downstream\n  # dispatches (the site and geolens-examples)\
-          \ stay wired and\n  # independent. Without this, a release.yml-only PR skips\
-          \ the\n  # only suite that would notice one of them going away.\n  - '.github/workflows/release.yml'\n\
-          \  # test_publish_requires_green_commit.py runs the publish gate\n  # step\
-          \ and checks every publish job still needs it.\n  - '.github/workflows/publish.yml'\n\
-          \  # test_codeql_qtable_suppressions.py reads both of these by\n  # literal\
-          \ path: it asserts the init step still runs the local\n  # alert-suppression\
-          \ query, that a step still acts on the SARIF,\n  # and that the query still\
-          \ refuses to honour ruff's noqa\n  # comments. Without these entries a codeql.yml-only\
-          \ PR skips the\n  # only test that checks any of it. See AGENTS.md > Security\
-          \ >\n  # CodeQL.\n  - '.github/workflows/codeql.yml'\n  - '.github/codeql/**'\n\
-          \  # test_unscoped_finding_markers.py reads this config\n  # and asserts\
-          \ the marker hook still runs the detector, so a\n  # config-only PR must\
-          \ run the suite that notices a hook drifting.\n  - '.pre-commit-config.yaml'\n\
-          \  # test_runtime_db_role.py reads this script's source.\n  - 'scripts/tests/test-backup-restore-roundtrip.sh'\n\
-          \  # Backend tests that build these paths from parts\n  # (ROOT / \"scripts\"\
-          \ / ...) and read or import them.\n  - 'scripts/flatten_openapi_defs.py'\n\
-          \  - 'scripts/init-test-db.sh'\n  - 'scripts/install.sh'\n  - 'scripts/minio-setup.sh'\n\
-          \  - 'scripts/restore.sh'\n  - 'scripts/showcase-121-state.py'\nfrontend:\n\
-          \  - 'frontend/**'\n  - 'backend/openapi.json'\n  - 'scripts/flatten_openapi_defs.py'\n\
-          \  # template-parity.test.ts asserts the in-app problem\n  # reporter's\
-          \ prefill against this Issue Form \u2014 a template-only PR\n  # must still\
-          \ run the frontend tests or drift lands silently.\n  - '.github/ISSUE_TEMPLATE/bug_report.yml'\n\
-          \  # A bump of root @playwright/test must run the frontend/e2e/axe jobs,\n\
-          \  # so the root manifests belong in this filter.\n  - 'package.json'\n\
-          \  - 'package-lock.json'\ne2e:\n  - 'backend/**'\n  - 'frontend/**'\n  -\
-          \ 'e2e/**'\n  - 'playwright.config.ts'\n  - 'playwright.builder-hardening.config.ts'\n\
-          \  - 'docker-compose*.yml'\n  # The Playwright toolchain lives in the ROOT\
-          \ manifests.\n  - 'package.json'\n  - 'package-lock.json'\n  # Same rationale\
-          \ as the backend filter's workflow entry:\n  # a change to this workflow\
-          \ alters HOW the e2e-smoke PR gate\n  # runs, so the gate must run on PRs\
-          \ that touch it.\n  - '.github/workflows/ci.yml'\n  - '.github/actions/setup-browser/**'\n\
-          \  # The smoke job copies .env.example and boots\n  # the compose stack,\
-          \ so its remaining build/boot inputs must\n  # trigger the gate: the root\
-          \ api/worker Dockerfile and the\n  # .dockerignore that trims its context,\
-          \ the db image context\n  # (./db) whose postgresql.conf is also mounted,\
-          \ and the postgres\n  # initdb script.\n  - '.env.example'\n  - 'Dockerfile*'\n\
-          \  - '.dockerignore'\n  - 'db/**'\n  - 'scripts/init-db.sh'\ncli:\n  - 'cli/**'\n\
-          \  - 'sdks/python/**'\n  # test_cli_round_trip.py applies examples/manifests/first-catalog\n\
-          \  # verbatim \u2014 an example-only change must still run the CLI suite.\n\
-          \  - 'examples/**'\nmcp:\n  - 'mcp/**'\n  - 'sdks/python/**'\n  # The live\
-          \ tier tests backend BEHAVIOR,\n  # not just schema \u2014 a runtime regression\
-          \ in the handlers the\n  # five tools read (or in the auth/config paths\
-          \ the tier relies\n  # on) can ship with a byte-identical openapi.json,\
-          \ so the whole\n  # backend tree must trigger the suite, plus the compose\n\
-          \  # build/boot inputs the job uses (same set as the e2e filter).\n  - 'backend/**'\n\
-          \  - 'docker-compose*.yml'\n  - 'Dockerfile*'\n  - '.dockerignore'\n  -\
-          \ '.env.example'\n  - 'db/**'\n  - 'scripts/init-db.sh'\n  # The job invokes\
-          \ the root `make mcp-test`\n  # and `make mcp-live-test` recipes, so a Makefile-only\
-          \ change\n  # must run it.\n  - 'Makefile'\n  # Same rationale as the backend\
-          \ filter's workflow entry: a change\n  # to this workflow alters HOW the\
-          \ mcp job runs (incl. the live\n  # tier's boot recipe), so the job must\
-          \ run on PRs that touch it.\n  - '.github/workflows/ci.yml'\n# A PR that\
-          \ only touches the SDKs' own toolchain\n# (generator, package.json, tsconfig)\
-          \ would run neither drift gate,\n# so generator breakage could merge green\
-          \ and redden main on push.\nsdks:\n  - 'sdks/**'\n  - 'backend/openapi.json'\n\
-          \  # `make sdks-check` is driven by the Makefile recipe and the\n  # flatten\
-          \ intermediate \u2014 a change to either alters what the drift\n  # gate\
-          \ regenerates, so it must run.\n  - 'Makefile'\n  - 'scripts/flatten_openapi_defs.py'\n\
-          alembic:\n  - 'backend/alembic/**'\n  - 'backend/scripts/test_alembic_upgrade_clean_db.sh'\n\
-          \  # The clean-DB harness bind-mounts both init scripts. Changes to\n  #\
-          \ either must exercise the exact fresh-cluster boot path.\n  - 'scripts/init-db.sh'\n\
-          \  - 'scripts/lib/configure-runtime-db-role.sh'\n  # The real model layout,\
-          \ so model-only PRs still trigger alembic\n  # check (blocks model migration\
-          \ drift).\n  - 'backend/app/**/models.py'\n  - 'backend/app/core/db/models.py'\n\
-          \  - 'backend/app/processing/**/models.py'\n  - 'db/**'\n# The previous-release\
-          \ check also runs on every migration or model\n# change above; this adds\
-          \ its own inputs.\ncompat:\n  - 'scripts/previous-release-compat.sh'\n \
-          \ - '.github/workflows/ci.yml'\ninstaller:\n  - 'scripts/install.sh'\n \
-          \ - 'scripts/upgrade.sh'\n  - 'scripts/restore.sh'\n  - 'scripts/check-env.sh'\n\
-          \  - 'scripts/lib/common.sh'\n  # Preflight reads .env through common.sh's\n\
-          \  # get_env_value, so both it and its test belong on this filter.\n  -\
-          \ 'scripts/preflight-env.sh'\n  - 'scripts/tests/test-preflight-env.sh'\n\
-          \  - 'scripts/backup-entrypoint.sh'\n  - 'scripts/tests/test-install-tag-resolution.sh'\n\
-          \  - 'scripts/tests/installer-docker.sh'\n  - 'scripts/tests/test-install-upgrade-detection.sh'\n\
-          \  - 'scripts/tests/test-install-readiness.sh'\n  - 'scripts/tests/test-install-secret-generation.sh'\n\
-          \  - 'scripts/tests/test-env-file-mode.sh'\n  - 'scripts/tests/test-install-bundled-cache.sh'\n\
-          \  - 'scripts/tests/test-install-main-wrapper.sh'\n  - 'scripts/tests/test-upgrade-order.sh'\n\
-          \  - 'scripts/tests/test-upgrading-doc-consistency.sh'\n  - 'scripts/tests/test-backup-s3-signature.sh'\n\
-          \  - 'scripts/tests/test-restore-trap-safety.sh'\n  - 'scripts/tests/test-restore-env-sourcing-safety.sh'\n\
-          \  - 'scripts/tests/test-env-file-compose-oracle.sh'\n  - 'Makefile'\n \
-          \ - 'scripts/tests/test-make-reset-db.sh'\n  - 'scripts/dev-test.py'\n \
-          \ - 'scripts/tests/test-dev-test.sh'\n  - 'scripts/tests/dev-audit.test.mjs'\n\
-          \  - 'e2e/record-detail-ux-audit.spec.ts'\n  - '.github/workflows/ci.yml'\n\
-          \  - 'scripts/check_env_doc_drift.py'\n  - 'tests/test_check_env_doc_drift.py'\n\
-          \  # check_env_doc_drift.py parses the Settings fields out of these\n  #\
-          \ files \u2014 a new Settings field must re-run the drift gate.\n  - 'backend/app/core/config.py'\n\
-          \  - 'backend/app/core/config_ai.py'\n  - 'backend/app/core/auth_settings.py'\n\
-          \  - '.env.example'\n  - 'UPGRADING.md'\n  # The drift gate resolves scripts/\
-          \ paths referenced by\n  # these docs, so an edit to any of them (or a script\
-          \ deletion)\n  # must re-run it, not just land unchecked until the push\
-          \ on main.\n  - '.env.test.example'\n  - 'RUNBOOK.md'\n  - 'README.md'\n\
-          \  # Translations carry the same install/upgrade commands, so a path\n \
-          \ # broken only in one of them must fail the gate too.\n  - 'README.de.md'\n\
-          \  - 'README.es.md'\n  - 'README.fr.md'\n  - 'README.zh.md'\n  - 'EDITIONS.md'\n\
-          \  - 'SUPPORT.md'\n  - 'scripts/**'\n  - 'docker-compose.yml'\n  - 'docker-compose.prod.yml'\n\
-          backup:\n  - 'scripts/backup-entrypoint.sh'\n  - 'scripts/restore.sh'\n\
-          \  - 'scripts/init-db.sh'\n  - 'scripts/lib/configure-runtime-db-role.sh'\n\
-          \  - 'scripts/tests/test-backup-restore-roundtrip.sh'\n  - 'scripts/tests/test-restore-into-fresh-database.sh'\n\
-          \  # restore.sh sources it, and the swap test copies both.\n  - 'scripts/lib/common.sh'\n\
-          \  # The bundled-mode leg restores through the REAL\n  # restore.sh against\
-          \ this db-only compose stack.\n  - 'scripts/tests/ci-restore-db.compose.yml'\n\
-          \  # The swap test's full-disk case adds it to that stack.\n  - 'scripts/tests/ci-restore-db.small-disk.compose.yml'\n\
-          \  - 'db/**'\n  # Both compose files carry the backup service healthcheck.\n\
-          \  - 'docker-compose.yml'\n  - 'docker-compose.prod.yml'\n  - 'Dockerfile'\n\
-          \  - '.github/workflows/publish.yml'\n  # The round-trip proof itself is\
-          \ ~220 inline lines of THIS\n  # workflow \u2014 a ci.yml-only edit to those\
-          \ steps must run them.\n  - '.github/workflows/ci.yml'\n# The promtool suite.\
-          \ Separate from `backend`\n# because it needs no Python at all and should\
-          \ not run on every\n# backend PR; the alerts files are in BOTH filters on\
-          \ purpose, since\n# backend/tests/test_alert_rules.py reads them too.\n\
-          monitoring:\n  - 'infra/monitoring/**'\n  # The job is defined in this workflow,\
-          \ so a change to its steps\n  # must run them.\n  - '.github/workflows/ci.yml'\n\
-          # The code between a database connection and a published copy, and\n# the\
-          \ image that carries GDAL's MSSQLSpatial driver and FreeTDS.\ndatabase_import:\n\
-          \  - 'backend/app/core/config_database_sources.py'\n  - 'backend/app/platform/database_sources.py'\n\
-          \  - 'backend/app/platform/gdal_env.py'\n  - 'backend/app/platform/dataset_origin.py'\n\
-          \  - 'backend/app/platform/refresh/**'\n  - 'backend/app/modules/catalog/sources/database_router.py'\n\
-          \  - 'backend/app/modules/catalog/datasets/api/router_refresh*.py'\n  -\
-          \ 'backend/app/processing/ingest/database_import.py'\n  - 'backend/app/processing/ingest/tasks_database.py'\n\
-          \  - 'backend/app/processing/ingest/tasks_reupload.py'\n  - 'backend/app/processing/ingest/tasks_common.py'\n\
-          \  - 'backend/app/processing/ingest/tasks_staging.py'\n  - 'backend/app/processing/ingest/publication.py'\n\
-          \  - 'backend/tests/test_database_import_mssql.py'\n  - 'backend/uv.lock'\n\
-          \  - 'Dockerfile'\n  - '.github/workflows/ci.yml'\n"
   pre-commit:
     name: Pre-commit
     runs-on: ubuntu-26.04
@@ -401,9 +110,8 @@ jobs:
       run: gitleaks dir . -c .gitleaks.toml --redact --no-banner
   backend-lint:
     name: Backend Lint
-    needs: changes
-    if: needs.changes.outputs.backend == 'true' || (github.event_name == 'push' &&
-      needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group'
+    if: '''true'' == ''true'' || (github.event_name == ''push'' && ''true'' != ''true'')
+      || github.event_name == ''merge_group'''
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
@@ -448,10 +156,8 @@ jobs:
         echo "OK: no 'cloud' runtime literal in core/edition.py or core/license.py"
   backend-test:
     name: Backend Tests (${{ matrix.shard }}/4)
-    needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.alembic ==
-      'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified
-      != 'true') || github.event_name == 'merge_group'
+    if: '''true'' == ''true'' || ''true'' == ''true'' || (github.event_name == ''push''
+      && ''true'' != ''true'') || github.event_name == ''merge_group'''
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
@@ -780,9 +486,8 @@ jobs:
         retention-days: 14
   frontend-lint:
     name: Frontend Lint & Typecheck
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true' || (github.event_name == 'push' &&
-      needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group'
+    if: '''true'' == ''true'' || (github.event_name == ''push'' && ''true'' != ''true'')
+      || github.event_name == ''merge_group'''
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
@@ -843,9 +548,8 @@ jobs:
       run: npm run build:app
   frontend-test:
     name: Frontend Tests
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true' || (github.event_name == 'push' &&
-      needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group'
+    if: '''true'' == ''true'' || (github.event_name == ''push'' && ''true'' != ''true'')
+      || github.event_name == ''merge_group'''
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     defaults:
@@ -889,10 +593,8 @@ jobs:
         retention-days: 14
   cli-test:
     name: CLI Tests
-    needs: changes
-    if: needs.changes.outputs.cli == 'true' || needs.changes.outputs.backend == 'true'
-      || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true')
-      || github.event_name == 'merge_group'
+    if: '''true'' == ''true'' || ''true'' == ''true'' || (github.event_name == ''push''
+      && ''true'' != ''true'') || github.event_name == ''merge_group'''
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
