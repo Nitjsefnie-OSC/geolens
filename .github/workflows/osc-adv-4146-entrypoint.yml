@@ -49,6 +49,11 @@ jobs:
     name: Entrypoint URL tests
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    env:
+      POSTGRES_PASSWORD: ci-padding-no-db
+      JWT_SECRET_KEY: openapi-snapshot-padding-key-32chars
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
     defaults:
       run:
         working-directory: backend
