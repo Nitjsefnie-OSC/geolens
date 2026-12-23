@@ -3,7 +3,7 @@
 # Jobs kept (verbatim, except the two sanctioned adaptations:
 # checkout pinned to ${{ inputs.target_ref }}, and the inserted
 # Provenance step):
-#   - rotation-tests [test-run steps: Rotation tests / uv run pytest -v -n 4 -p no:cacheprovider tests/test_embed_tokens.py tests/test_builder_audit_p0p1_sharing.py tests/test_embed_token_map_audience.py tests/test_embed_domain_lock_shipped_defaults_1548.py tests/test_recheck_routes.py] [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
+#   - rotation-tests [test-run steps: Rotation tests / uv run pytest -v -n 4 -p no:cacheprovider tests/test_embed_tokens.py tests/test_builder_audit_p0p1_sharing.py tests/test_embed_token_map_audience.py tests/test_embed_domain_lock_shipped_defaults_1548.py tests/test_recheck_routes.py tests/test_map_share_waits_on_dataset_change.py] [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
 # DELIBERATELY EXCLUDED (loud):
 #   - none
 
@@ -161,7 +161,7 @@ jobs:
       run: uv run alembic upgrade heads
     - name: Rotation tests
       run: |
-        uv run pytest -v -n 4 -p no:cacheprovider tests/test_embed_tokens.py tests/test_builder_audit_p0p1_sharing.py tests/test_embed_token_map_audience.py tests/test_embed_domain_lock_shipped_defaults_1548.py tests/test_recheck_routes.py
+        uv run pytest -v -n 4 -p no:cacheprovider tests/test_embed_tokens.py tests/test_builder_audit_p0p1_sharing.py tests/test_embed_token_map_audience.py tests/test_embed_domain_lock_shipped_defaults_1548.py tests/test_recheck_routes.py tests/test_map_share_waits_on_dataset_change.py
       id: osc_test_run
     - name: Mutant verdict (killed)
       if: always() && steps.osc_test_run.outcome == 'failure'
