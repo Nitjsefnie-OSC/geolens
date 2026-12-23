@@ -10,13 +10,13 @@
 #   - frontend-lint [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
 #   - frontend-test [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
 #   - cli-test [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - openapi-snapshot [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
+#   - sdks-check [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
 # Ungated (not emitted; needs edges dropped, needs.<job>.outputs.* in if: read as 'true'): changes
 # DELIBERATELY EXCLUDED (loud):
 #   - cancel-superseded-queue-runs: not in the keep list
 #   - installer-test: not in the keep list
 #   - backup-roundtrip: not in the keep list
-#   - openapi-snapshot: not in the keep list
-#   - sdks-check: not in the keep list
 #   - version-coherence: not in the keep list
 #   - docs-contract: not in the keep list
 #   - readme-assets: not in the keep list
@@ -737,3 +737,99 @@ jobs:
     - name: CLI round-trip integration test
       working-directory: backend
       run: uv run pytest tests/test_cli_round_trip.py -v
+  openapi-snapshot:
+    name: OpenAPI Snapshot Drift
+    if: '''true'' == ''true'' || ''true'' == ''true'' || (github.event_name == ''push''
+      && ''true'' != ''true'') || github.event_name == ''merge_group'''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      JWT_SECRET_KEY: openapi-snapshot-padding-key-32chars
+      POSTGRES_PASSWORD: ci-padding-no-db
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+      PYTHONPATH: .
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        version: 0.10.2
+        enable-cache: true
+        cache-dependency-glob: backend/uv.lock
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.14'
+    - name: Install dependencies
+      run: uv sync --locked --dev
+    - name: Verify openapi.json is up to date
+      run: uv run python scripts/dump_openapi.py --check
+  sdks-check:
+    name: SDKs Drift Gate
+    if: '''true'' == ''true'' || ''true'' == ''true'' || (github.event_name == ''push''
+      && ''true'' != ''true'') || github.event_name == ''merge_group'''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      JWT_SECRET_KEY: sdks-check-padding-key-32characters-here
+      POSTGRES_PASSWORD: ci-padding-no-db
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+      PYTHONPATH: backend
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        version: 0.10.2
+        enable-cache: true
+        cache-dependency-glob: backend/uv.lock
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.14'
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: sdks/typescript/package-lock.json
+    - name: Install backend dependencies (for dump_openapi.py)
+      working-directory: backend
+      run: uv sync --locked --dev
+    - name: Install TypeScript SDK dependencies (locked)
+      working-directory: sdks/typescript
+      env:
+        NPM_CONFIG_FETCH_TIMEOUT: '30000'
+        NPM_CONFIG_FETCH_RETRIES: '2'
+        NPM_CONFIG_LOGLEVEL: http
+      run: npm ci
+    - name: Regenerate SDKs and check for drift
+      run: make sdks-check
