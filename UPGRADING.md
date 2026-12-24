@@ -408,6 +408,17 @@ confirm the recovery point with your provider. Run the
 Read the section of every release after the one you run, up to the one you
 install. The newest comes first.
 
+### Upgrading to releases after 1.38.0
+
+#### Stop the 1.38 workers before migration 0122
+
+1.39 runs migration 0122, which changes the job queue tables. In a rolling
+upgrade from 1.38, let running imports finish or stop the 1.38 workers before it
+runs. A 1.38 worker that fetches a job at the wrong moment can exit. It can't
+start again on the newer schema, and an import still running on it after the
+shutdown timeout is lost. Replace the 1.38 workers promptly afterwards. If 0122
+stops on its lock timeout, run the same version again.
+
 ### Upgrading to 1.38
 
 1.38 runs eight migrations, 0114 to 0121. 0114 pauses
