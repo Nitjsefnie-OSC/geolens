@@ -1066,6 +1066,17 @@ jobs:
         docker buildx build --load --target backup -t geolens-backup:built "$RUNNER_TEMP/built"
         docker pull "ghcr.io/geolens-io/geolens-backup:${RELEASED_VERSION}"
         docker image ls --digests | grep geolens-backup
+    - name: Stop signal of the earlier image
+      run: |
+        # The idle scheduler, as the earlier image runs it, then with SIGTERM.
+        for signal in "" SIGTERM; do
+          id=$(docker run -d --init ${signal:+--stop-signal "$signal"} --entrypoint bash geolens-backup:built -c 'while true; do sleep 30; done')
+          sleep 2
+          began=$(date +%s)
+          docker stop "$id" >/dev/null
+          echo "STOP signal=${signal:-$(docker inspect -f '{{.Config.StopSignal}}' "$id") (image default)} seconds=$(($(date +%s) - began)) exit=$(docker inspect -f '{{.State.ExitCode}}' "$id")"
+          docker rm "$id" >/dev/null
+        done
     - name: Run the probe
       env:
         NEW_IMAGE: geolens-backup:candidate
@@ -1208,9 +1219,9 @@ jobs:
             [ "$(owners)" = "0:0 " ] || fail "expected root files, found $(owners)"
             pass "1. earlier image and Compose file fill the volume as root: $LAST"
 
-            # Another day, so that retention keeps the set beside the ones below.
+            # Another day and week, so that retention keeps the set beside the ones below.
             aged="$(vol "$LAST" <<'SH'
-        aged="$(date --date='2 days ago' +%Y%m%d)_020000"
+        aged="$(date --date='7 days ago' +%Y%m%d)_020000"
         cd /backups
         for file in daily/*"$1"*; do mv "$file" "${file/$1/$aged}"; done
         rm -f weekly/*
@@ -1219,7 +1230,7 @@ jobs:
             sed -i.bak "s/$1/$aged/" .last-good-dump
             rm .last-good-dump.bak
         fi
-        touch --date='2 days ago' daily/* .last-*
+        touch --date='7 days ago' daily/* .last-*
         echo "$aged"
         SH
         )"
@@ -1244,7 +1255,7 @@ jobs:
                 cat "$WORK/refused.log"
                 fail "the earlier image and Compose file work without the reversal"
             fi
-            grep -q 'Permission denied' "$WORK/refused.log" || { cat "$WORK/refused.log"; fail "it failed for another reason"; }
+            grep -q '/backups/.*Permission denied' "$WORK/refused.log" || { cat "$WORK/refused.log"; fail "it failed for another reason"; }
             [ "$(marker_time .last-success)" = "$success" ] || fail "a failed cycle moved .last-success"
             awk '/^## / { on = $0 == "## Backups run without root" } on && /^```/ { code = !code; next } on && code' \
                 "$NEW_TREE/UPGRADING.md" | sed "s/^project=.*/project='$PROJECT'/" > "$WORK/reversal.sh"
