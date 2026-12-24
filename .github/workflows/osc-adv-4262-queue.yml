@@ -3,7 +3,7 @@
 # Jobs kept (verbatim, except the two sanctioned adaptations:
 # checkout pinned to ${{ inputs.target_ref }}, and the inserted
 # Provenance step):
-#   - queue-schema-tests [test-run steps: Queue schema tests / uv run pytest -v -p no:cacheprovider tests/test_procrastinate_queue_schema.py] [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
+#   - queue-schema-tests [test-run steps: Queue schema tests / uv run pytest -v -p no:cacheprovider tests/test_procrastinate_*.py] [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
 # DELIBERATELY EXCLUDED (loud):
 #   - none
 
@@ -161,7 +161,7 @@ jobs:
       run: uv run alembic upgrade heads
     - name: Queue schema tests
       run: |
-        uv run pytest -v -p no:cacheprovider tests/test_procrastinate_queue_schema.py
+        uv run pytest -v -p no:cacheprovider tests/test_procrastinate_*.py
       id: osc_test_run
     - name: Mutant verdict (killed)
       if: always() && steps.osc_test_run.outcome == 'failure'
