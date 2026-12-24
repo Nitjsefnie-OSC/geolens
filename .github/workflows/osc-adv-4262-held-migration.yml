@@ -1,6 +1,7 @@
 # OSC fork CI: procrastinate 3.11 workers must live through the queue
 # migration's lock on the jobs table. The control runs an earlier version of
-# the migration, under which a worker must die.
+# the migration, under which a worker must die, and replan shows what one
+# prepared fetch does at each step of both versions.
 
 name: OSC held queue migration
 
@@ -27,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        probe: [held, full-speed, control]
+        probe: [replan, held, full-speed, control]
     env:
       POSTGRES_USER: geolens
       POSTGRES_PASSWORD: geolens_test
@@ -65,6 +66,14 @@ jobs:
           git fetch --depth=1 origin 28b793b758d1f81dfb304e535eca558ea24061c6
           git checkout -q --detach FETCH_HEAD
           echo "control: new/ is the migration without its guard, $(git rev-parse HEAD)"
+
+      - name: Unguarded tree
+        if: matrix.probe == 'replan'
+        working-directory: new
+        run: |
+          git fetch --depth=1 origin 28b793b758d1f81dfb304e535eca558ea24061c6
+          git worktree add -q --detach ../unguarded FETCH_HEAD
+          echo "unguarded/ is the migration without its guard, $(git -C ../unguarded rev-parse HEAD)"
 
       # main with 1.38.0 prepared, before the queue migration: procrastinate
       # 3.11.0, schema head 0121_workspace_export_history.
@@ -164,7 +173,14 @@ jobs:
         working-directory: old/backend
         run: uv run alembic upgrade heads
 
+      - name: Fetch at each step of the migration
+        if: matrix.probe == 'replan'
+        run: >-
+          old/backend/.venv/bin/python ci/.github/osc/replan.py
+          --target new/backend --unguarded unguarded/backend
+
       - name: Migrate under running workers
+        if: matrix.probe != 'replan'
         run: >-
           old/backend/.venv/bin/python ci/.github/osc/held_migration.py run
           ${{ matrix.probe }} --old old/backend --new new/backend --out "$RUNNER_TEMP/held-migration"
@@ -174,7 +190,7 @@ jobs:
         run: docker logs --tail 100 test-postgres
 
       - name: Upload the process logs
-        if: always()
+        if: always() && matrix.probe != 'replan'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: held-migration-logs-${{ matrix.probe }}

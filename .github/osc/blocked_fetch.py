@@ -191,6 +191,32 @@ def waiting_for(admin, pid):
     return row and f"{row['mode']} on {row['relation']}"
 
 
+def wait_seen(admin, caller, pending):
+    """What a call in another thread waits for, or None if it does not."""
+    waited, deadline = None, time.monotonic() + 5
+    while not waited and not pending.done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+        waited = waiting_for(admin, caller.info.backend_pid)
+    if waited:
+        time.sleep(0.3)
+        if pending.done() or not waiting_for(admin, caller.info.backend_pid):
+            return None
+    return waited
+
+
+def prime(name, admin, caller, worker_id):
+    """Make the call often enough on one connection that it is prepared there."""
+    for number in range(8):
+        call(caller, name, arguments_for(name, admin, worker_id, number))
+        admin.execute("DELETE FROM procrastinate_jobs")
+    known = caller.execute(
+        "SELECT count(*) FROM pg_prepared_statements WHERE strpos(statement, %s) > 0",
+        [FUNCTIONS[name]],
+    ).fetchone()
+    if not known["count"]:
+        raise NotMeasured(f"{name} was not prepared after 8 calls")
+
+
 def lock_first(admin):
     """Make the fetch function take its table lock before anything else."""
     [definition] = (
@@ -222,16 +248,7 @@ def blocked_call(name, *, prepared, change=None):
             change(admin)
         worker_id = call(admin, "register_worker", {})["worker_id"]
         if prepared:
-            for number in range(8):
-                call(caller, name, arguments_for(name, admin, worker_id, number))
-                admin.execute("DELETE FROM procrastinate_jobs")
-            known = caller.execute(
-                "SELECT count(*) FROM pg_prepared_statements"
-                " WHERE strpos(statement, %s) > 0",
-                [FUNCTIONS[name]],
-            ).fetchone()
-            if not known["count"]:
-                raise NotMeasured(f"{name} was not prepared after 8 calls")
+            prime(name, admin, caller, worker_id)
         arguments = arguments_for(name, admin, worker_id, 100)
         before = statuses(admin)
 
@@ -239,14 +256,7 @@ def blocked_call(name, *, prepared, change=None):
         for statement in ADD_LOCK_MODE:
             locker.execute(statement)
         pending = thread.submit(outcome, call, caller, name, arguments)
-        waited, deadline = None, time.monotonic() + 5
-        while not waited and not pending.done() and time.monotonic() < deadline:
-            time.sleep(0.05)
-            waited = waiting_for(admin, caller.info.backend_pid)
-        if waited:
-            time.sleep(0.3)
-            if pending.done() or not waiting_for(admin, caller.info.backend_pid):
-                waited = None
+        waited = wait_seen(admin, caller, pending)
         locker.execute("COMMIT")
         succeeded, text = pending.result(timeout=30)
         if not waited and name == "fetch_job":

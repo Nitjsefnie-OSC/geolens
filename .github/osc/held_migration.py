@@ -3,8 +3,9 @@
 A 3.11 fetch that waits inside its function while the migration adds a column
 to the jobs table fails when it wakes up, and its worker exits. Three probes:
 
-  held        the migration, made to sleep before its transaction ends, under
-              one worker that keeps fetching: it must live, and so must every job
+  held        the migration, made to sleep after its index swap and again before
+              its transaction ends, under one worker that keeps fetching: it must
+              live, and so must every job
   full-speed  the migration as written under several workers fetching as fast
               as they can: the same
   control     ``held`` on a migration known to be unsafe: a worker must die, or
@@ -39,19 +40,34 @@ class Load(NamedTuple):
     polling: float  # seconds between a worker's fetches of an empty queue
     batch: int  # jobs deferred at once
     pause: float  # seconds between two batches
-    hold: bool  # whether the migration sleeps while it has the lock
+    backlog: int  # defer only while fewer jobs wait; 0 defers regardless
+    hold: bool  # whether the migration sleeps, once before it takes the lock
 
 
-# The queue connector has three connections. A call that waits for the lock keeps
-# one, so jobs come one at a time: few are finishing when the lock arrives, and
-# the fetches still get through to the database.
-HELD = Load(trials=10, workers=1, polling=0.02, batch=1, pause=0.025, hold=True)
+# A fetch that finds no job returns NULL, whose columns PostgreSQL never compares,
+# so it survives the lock unguarded. Jobs therefore have to be waiting all the
+# time, and few enough of them to be done soon after the trial.
+HELD = Load(
+    trials=10,
+    workers=1,
+    polling=0.02,
+    batch=20,
+    pause=0.01,
+    backlog=40,
+    hold=True,
+)
 LOADS = {
     "held": HELD,
     "full-speed": Load(
-        trials=5, workers=4, polling=0.001, batch=3, pause=0.02, hold=False
+        trials=5,
+        workers=4,
+        polling=0.001,
+        batch=3,
+        pause=0.02,
+        backlog=0,
+        hold=False,
     ),
-    "control": HELD._replace(trials=3),
+    "control": HELD._replace(trials=6),
 }
 CONCURRENCY = 20
 FETCH = blocked_fetch.FUNCTIONS["fetch_job"]
@@ -70,6 +86,13 @@ async def defer_steadily(load, journal):
     async with app.open_async():
         journal.write("ready")
         while not stop.is_set():
+            if load.backlog:
+                queues = await app.job_manager.list_queues_async(
+                    queue=rolling_queue.QUEUE
+                )
+                if sum(queue["todo"] for queue in queues) >= load.backlog:
+                    await asyncio.sleep(load.pause)
+                    continue
             ids = await work.batch_defer_async(*[{"seconds": 0}] * load.batch)
             journal.write("deferred", ids=ids)
             await asyncio.sleep(load.pause)
@@ -121,8 +144,21 @@ def migration_after(revision, versions):
     return found[0]
 
 
-def sleep_at_the_end(source):
-    """Add a sleep after the last statement of a migration's upgrade()."""
+def is_autocommit_block(node):
+    return isinstance(node, ast.With) and any(
+        isinstance(item.context_expr, ast.Call)
+        and isinstance(item.context_expr.func, ast.Attribute)
+        and item.context_expr.func.attr == "autocommit_block"
+        for item in node.items
+    )
+
+
+def add_sleeps(source):
+    """Make a migration's upgrade() sleep after its autocommit block and at its end.
+
+    The first lets every connection fetch between the index swap and the lock,
+    the second holds the lock.
+    """
     found = [
         node
         for node in ast.parse(source).body
@@ -130,12 +166,16 @@ def sleep_at_the_end(source):
     ]
     if len(found) != 1:
         raise SystemExit(f"the migration has {len(found)} upgrade(), expected one")
-    last = found[0].body[-1]
-    if isinstance(last, ast.Return):
-        raise SystemExit("the migration's upgrade() ends in a return")
+    body = found[0].body
+    blocks = [node for node in body if is_autocommit_block(node)]
+    if len(blocks) != 1:
+        raise SystemExit(f"upgrade() has {len(blocks)} autocommit blocks, expected one")
+    if isinstance(body[-1], ast.Return) or body[-1] is blocks[0]:
+        raise SystemExit("upgrade() does not end in a statement that keeps the lock")
     lines = source.splitlines(keepends=True)
-    sleep = f'{" " * last.col_offset}op.execute("SELECT pg_sleep(2)")\n'
-    lines.insert(last.end_lineno, sleep)
+    for node, seconds in ((body[-1], 2), (blocks[0], 1)):  # the later line first
+        sleep = f'{" " * node.col_offset}op.execute("SELECT pg_sleep({seconds})")\n'
+        lines.insert(node.end_lineno, sleep)
     return "".join(lines)
 
 
@@ -333,8 +373,8 @@ def drive(probe, old, new, out):
         path = migration_after(
             rolling_queue.OLD_REVISION, trees["new"] / "alembic/versions"
         )
-        path.write_text(sleep_at_the_end(path.read_text()))
-        print(f"{path.name} now sleeps at the end of upgrade()")
+        path.write_text(add_sleeps(path.read_text()))
+        print(f"{path.name} now sleeps after its autocommit block and at its end")
     blocked_fetch.log_statements(duration="off")
 
     held, died, failures = 0, 0, []
