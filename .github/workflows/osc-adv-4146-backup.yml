@@ -61,9 +61,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: osc-manual-${{ github.repository }}-${{ inputs.target_ref }}
-  cancel-in-progress: true
 env:
   BASE_SHA: 23f20554faffbe5b208834ce054a8072b74e380a
   RELEASED_VERSION: 1.37.0

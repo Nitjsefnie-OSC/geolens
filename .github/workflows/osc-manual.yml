@@ -2,7 +2,7 @@
 # check with scripts/verify_wrapper.py before pushing.
 # Jobs kept (verbatim, except the two sanctioned adaptations:
 # checkout pinned to ${{ inputs.target_ref }}, and the inserted
-# Provenance step):
+# Provenance step; job-level concurrency is dropped):
 #   - pre-commit
 #   - backend-lint [keeps its own if: ('true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
 #   - backend-test [keeps its own if: ('true' == 'true' || 'true' == 'true' || (github.event_name == 'push' && 'true' != 'true') || github.event_name == 'merge_group') - evaluated as written on workflow_dispatch too] [WARNING: if: only fires on push, so it is skipped under workflow_dispatch] [WARNING: if: only fires on merge_group, so it is skipped under workflow_dispatch]
@@ -49,10 +49,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: osc-manual-${{ github.repository }}-${{ inputs.target_ref }}
-  cancel-in-progress: true
 jobs:
   pre-commit:
     name: Pre-commit
