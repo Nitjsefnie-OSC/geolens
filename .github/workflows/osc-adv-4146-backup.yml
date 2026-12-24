@@ -1432,6 +1432,7 @@ jobs:
           -e HOME=/home/appuser)
         for cap in CHOWN DAC_OVERRIDE FOWNER KILL SETGID SETUID; do newer+=(--cap-add "$cap"); done
         owners() { sudo find /srv/backups -exec stat --format=%u:%g {} + | sort -u | xargs; }
+        newest() { sudo ls /srv/backups/daily | grep '\.dump$' | sort | tail -n 1; }
         sets() { sudo find /srv/backups/daily -name '*.dump' 2>/dev/null | wc -l; }
         fail() { echo "FAIL: $1"; tail -n 40 /tmp/log; exit 1; }
         run() { docker run "$@" --run-backup > /tmp/log 2>&1; }
@@ -1447,13 +1448,14 @@ jobs:
         [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
         echo "PASS 1. 1.37.0 with its own options backs up; the export stores the files as $(owners)"
 
+        first=$(newest)
         sleep 1
         run "${common[@]}" "${newer[@]}" new:probe || fail "the new image on storage only root can write"
         grep 'WARNING: uid 1001 cannot .* still run as root' /tmp/log || fail "no warning"
         if grep 'ERROR:' /tmp/log; then fail "an error beside the warning"; fi
         grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
         [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
-        [ "$(sets)" = 2 ] || fail "$(sets) sets, not 2"
+        [ "$(newest)" != "$first" ] || fail "no new set"
         echo "PASS 2. the new image warns, keeps backing up as root and changes no owner"
 
         give 1234:1234

@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  nfs:
+  backup-nfs:
     name: Backup on a root_squash export
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -24,103 +24,120 @@ jobs:
           POSTGRES_PASSWORD: geolens_test
           POSTGRES_DB: geolens
         ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U geolens -d geolens"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+        - 5432:5432
+        options: --health-cmd "pg_isready -U geolens -d geolens" --health-interval
+          5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ inputs.target_ref }}
-          persist-credentials: false
-      - name: Provenance
-        run: |
-          printf 'checked-out SHA: %s\n' "$(git rev-parse HEAD)"
-      - name: Images
-        run: |
-          docker buildx build --load --target backup -t new:probe .
-          docker pull -q ghcr.io/geolens-io/geolens-backup:1.37.0
-          docker tag ghcr.io/geolens-io/geolens-backup:1.37.0 old:probe
-          docker pull -q alpine
-      - name: Export
-        run: |
-          sudo timeout 240 apt-get update -q
-          sudo timeout 240 apt-get install -yq nfs-kernel-server
-          sudo modprobe nfsd || { sudo timeout 240 apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe nfsd; }
-          sudo mkdir -p /srv/backups /mnt/backups
-          sudo chown 65534:65534 /srv/backups
-          echo '/srv/backups 127.0.0.1(rw,sync,root_squash,no_subtree_check)' | sudo tee /etc/exports
-          sudo systemctl restart nfs-server
-          sudo exportfs -ra
-          sudo exportfs -v
-          sudo mount -t nfs -o vers=4.2,noac 127.0.0.1:/srv/backups /mnt/backups
-          findmnt /mnt/backups
-      - name: Probe
-        env:
-          PG: ${{ job.services.postgres.id }}
-        run: |
-          set -euo pipefail
-          docker exec -i "$PG" psql -U geolens -d geolens -Xq -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE SCHEMA IF NOT EXISTS catalog;
-          CREATE TABLE catalog.records (id serial PRIMARY KEY, name text);
-          CREATE TABLE catalog.datasets (id serial PRIMARY KEY, slug text);
-          INSERT INTO catalog.records (name) SELECT 'r-' || g FROM generate_series(1, 113) g;
-          SQL
-          mkdir -p /tmp/staging
-          echo raster > /tmp/staging/a.tif
-          common=(--rm --init --network host --security-opt no-new-privileges=true --cap-drop ALL
-            --tmpfs /var/lib/postgresql:size=1m,mode=0700
-            -e POSTGRES_HOST=localhost -e POSTGRES_USER=geolens -e POSTGRES_PASSWORD=geolens_test -e POSTGRES_DB=geolens
-            -v /mnt/backups:/backups -v /tmp/staging:/staging:ro)
-          # The options the new Compose files give the service.
-          newer=(--user 0:0 --read-only --tmpfs /tmp:size=256m,mode=1777 --tmpfs /home/appuser:size=64m,uid=1001,gid=1001
-            -e HOME=/home/appuser)
-          for cap in CHOWN DAC_OVERRIDE FOWNER KILL SETGID SETUID; do newer+=(--cap-add "$cap"); done
-          owners() { sudo find /srv/backups -exec stat --format=%u:%g {} + | sort -u | xargs; }
-          sets() { sudo find /srv/backups/daily -name '*.dump' 2>/dev/null | wc -l; }
-          fail() { echo "FAIL: $1"; tail -n 40 /tmp/log; exit 1; }
-          run() { docker run "$@" --run-backup > /tmp/log 2>&1; }
-          # The paths UPGRADING.md lists, changed on the server.
-          give() {
-            (cd /srv/backups; sudo chown -h "$1" .; sudo chown -hR "$1" daily weekly
-             for m in .last-success .last-offsite-success .last-good-dump .allow-empty-staging; do
-               if sudo test -e "$m"; then sudo chown -h "$1" "$m"; fi
-             done)
-          }
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - name: Images
+      run: |
+        docker buildx build --load --target backup -t new:probe .
+        docker pull -q ghcr.io/geolens-io/geolens-backup:1.37.0
+        docker tag ghcr.io/geolens-io/geolens-backup:1.37.0 old:probe
+        docker pull -q alpine
+    - name: Export
+      run: |
+        sudo timeout 240 apt-get update -q
+        sudo timeout 240 apt-get install -yq nfs-kernel-server
+        sudo modprobe nfsd || { sudo timeout 240 apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe nfsd; }
+        sudo mkdir -p /srv/backups /mnt/backups
+        sudo chown 65534:65534 /srv/backups
+        echo '/srv/backups 127.0.0.1(rw,sync,root_squash,no_subtree_check)' | sudo tee /etc/exports
+        sudo systemctl restart nfs-server
+        sudo exportfs -ra
+        sudo exportfs -v
+        sudo mount -t nfs -o vers=4.2,noac 127.0.0.1:/srv/backups /mnt/backups
+        findmnt /mnt/backups
+    - name: Probe
+      env:
+        PG: ${{ job.services.postgres.id }}
+      run: |
+        set -euo pipefail
+        docker exec -i "$PG" psql -U geolens -d geolens -Xq -v ON_ERROR_STOP=1 <<'SQL'
+        CREATE SCHEMA IF NOT EXISTS catalog;
+        CREATE TABLE catalog.records (id serial PRIMARY KEY, name text);
+        CREATE TABLE catalog.datasets (id serial PRIMARY KEY, slug text);
+        INSERT INTO catalog.records (name) SELECT 'r-' || g FROM generate_series(1, 113) g;
+        SQL
+        mkdir -p /tmp/staging
+        echo raster > /tmp/staging/a.tif
+        common=(--rm --init --network host --security-opt no-new-privileges=true --cap-drop ALL
+          --tmpfs /var/lib/postgresql:size=1m,mode=0700
+          -e POSTGRES_HOST=localhost -e POSTGRES_USER=geolens -e POSTGRES_PASSWORD=geolens_test -e POSTGRES_DB=geolens
+          -v /mnt/backups:/backups -v /tmp/staging:/staging:ro)
+        # The options the new Compose files give the service.
+        newer=(--user 0:0 --read-only --tmpfs /tmp:size=256m,mode=1777 --tmpfs /home/appuser:size=64m,uid=1001,gid=1001
+          -e HOME=/home/appuser)
+        for cap in CHOWN DAC_OVERRIDE FOWNER KILL SETGID SETUID; do newer+=(--cap-add "$cap"); done
+        owners() { sudo find /srv/backups -exec stat --format=%u:%g {} + | sort -u | xargs; }
+        newest() { sudo ls /srv/backups/daily | grep '\.dump$' | sort | tail -n 1; }
+        sets() { sudo find /srv/backups/daily -name '*.dump' 2>/dev/null | wc -l; }
+        fail() { echo "FAIL: $1"; tail -n 40 /tmp/log; exit 1; }
+        run() { docker run "$@" --run-backup > /tmp/log 2>&1; }
+        # The paths UPGRADING.md lists, changed on the server.
+        give() {
+          (cd /srv/backups; sudo chown -h "$1" .; sudo chown -hR "$1" daily weekly
+           for m in .last-success .last-offsite-success .last-good-dump .allow-empty-staging; do
+             if sudo test -e "$m"; then sudo chown -h "$1" "$m"; fi
+           done)
+        }
 
-          run "${common[@]}" old:probe || fail "1.37.0 with its own options"
-          [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
-          echo "PASS 1. 1.37.0 with its own options backs up; the export stores the files as $(owners)"
+        run "${common[@]}" old:probe || fail "1.37.0 with its own options"
+        [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
+        echo "PASS 1. 1.37.0 with its own options backs up; the export stores the files as $(owners)"
 
-          if run "${common[@]}" "${newer[@]}" new:probe; then fail "the new image worked"; fi
-          grep 'ERROR: uid 1001 cannot' /tmp/log || fail "no refusal"
-          [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
-          echo "PASS 2. the new image refuses to start, names the path and changes no owner"
+        first=$(newest)
+        sleep 1
+        run "${common[@]}" "${newer[@]}" new:probe || fail "the new image on storage only root can write"
+        grep 'WARNING: uid 1001 cannot .* still run as root' /tmp/log || fail "no warning"
+        if grep 'ERROR:' /tmp/log; then fail "an error beside the warning"; fi
+        grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
+        [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
+        [ "$(newest)" != "$first" ] || fail "no new set"
+        echo "PASS 2. the new image warns, keeps backing up as root and changes no owner"
 
-          give 1001:1001
-          before=$(sets); sleep 1
-          run "${common[@]}" "${newer[@]}" new:probe || fail "the new image after the change of owner"
-          grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
-          [ "$(owners)" = 1001:1001 ] || fail "owners $(owners)"
-          echo "PASS 3. after the change of owner on the server the new image backs up (sets before $before, after $(sets))"
+        give 1234:1234
+        if run "${common[@]}" "${newer[@]}" new:probe; then fail "the new image worked on storage that refuses both users"; fi
+        grep 'ERROR: uid 1001 cannot' /tmp/log || fail "no refusal"
+        [ "$(owners)" = 1234:1234 ] || fail "owners $(owners)"
+        echo "PASS 2b. where root can't write either, the new image names the path, exits and changes no owner"
 
-          if run "${common[@]}" "${newer[@]}" old:probe; then fail "1.37.0 with the new options worked"; fi
-          grep -m1 'Permission denied' /tmp/log || fail "it failed for another reason"
-          echo "PASS 4. 1.37.0 with the new Compose options can't write the files of uid 1001"
+        give 1001:1001
+        before=$(sets); sleep 1
+        run "${common[@]}" "${newer[@]}" new:probe || fail "the new image after the change of owner"
+        grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
+        [ "$(owners)" = 1001:1001 ] || fail "owners $(owners)"
+        echo "PASS 3. after the change of owner on the server the new image backs up (sets before $before, after $(sets))"
 
-          if docker run --rm -v /mnt/backups:/backups -w /backups alpine chown -h root:root . > /tmp/log 2>&1; then
-            fail "the export accepted the documented command"
-          fi
-          cat /tmp/log
-          echo "PASS 5. the export refuses the documented ownership command"
+        if run "${common[@]}" "${newer[@]}" old:probe; then fail "1.37.0 with the new options worked"; fi
+        grep -m1 'Permission denied' /tmp/log || fail "it failed for another reason"
+        echo "PASS 4. 1.37.0 with the new Compose options can't write the files of uid 1001"
 
-          give 65534:65534
-          sleep 1
-          run "${common[@]}" old:probe || fail "1.37.0 after the owner came back"
-          grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
-          sleep 1
-          run "${common[@]}" "${newer[@]}" old:probe || fail "1.37.0 with the new options after the owner came back"
-          echo "PASS 6. with the previous owner back, 1.37.0 backs up with either set of options"
-          echo "PASS all 6 legs"
+        if docker run --rm -v /mnt/backups:/backups -w /backups alpine chown -h root:root . > /tmp/log 2>&1; then
+          fail "the export accepted the documented command"
+        fi
+        cat /tmp/log
+        echo "PASS 5. the export refuses the documented ownership command"
+
+        give 65534:65534
+        sleep 1
+        run "${common[@]}" old:probe || fail "1.37.0 after the owner came back"
+        grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
+        sleep 1
+        run "${common[@]}" "${newer[@]}" old:probe || fail "1.37.0 with the new options after the owner came back"
+        echo "PASS 6. with the previous owner back, 1.37.0 backs up with either set of options"
+        echo "PASS all 7 legs"
