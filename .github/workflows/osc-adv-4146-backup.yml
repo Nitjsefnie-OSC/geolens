@@ -14,6 +14,7 @@
 #   - runtime-config [WARNING: source workflow does not run on pull_request/push (on: schedule, workflow_call)]
 #   - iac-scan [WARNING: source workflow does not run on pull_request/push (on: schedule, workflow_call)]
 #   - backup-rollback [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
+#   - backup-mutants [WARNING: source workflow does not run on pull_request/push (on: workflow_dispatch)]
 # Ungated (not emitted; needs edges dropped, needs.<job>.outputs.* in if: read as 'true'): changes
 # DELIBERATELY EXCLUDED (loud):
 #   - cancel-superseded-queue-runs: not in the keep list
@@ -1047,11 +1048,6 @@ jobs:
           exit 1
         fi
         printf 'checked-out SHA: %s\n' "$checked_out_sha"
-    - name: Provenance
-      run: |
-        git rev-parse HEAD
-        git merge-base --is-ancestor "$BASE_SHA" HEAD
-        git log --oneline "$BASE_SHA"..HEAD
     - name: Check out the earlier trees
       run: |
         git fetch --no-tags https://github.com/geolens-io/geolens.git "refs/tags/v${RELEASED_VERSION}"
@@ -1289,3 +1285,79 @@ jobs:
         echo "PASS all 15 legs"
         ROLLBACK_PROBE
         bash "$RUNNER_TEMP/rollback-probe.sh"
+  backup-mutants:
+    name: Backup user mutants
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      POSTGRES_PASSWORD: ci-padding-no-db
+      JWT_SECRET_KEY: openapi-snapshot-padding-key-32chars
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        version: 0.10.2
+        enable-cache: true
+        cache-dependency-glob: backend/uv.lock
+    - name: Install dependencies
+      run: uv sync --locked --dev
+    - name: Plant each mutant and run its tests
+      run: |
+        cat > /tmp/mutants.py <<'PY'
+        import pathlib, subprocess, sys
+
+        SCRIPT = pathlib.Path("../scripts/backup-entrypoint.sh")
+        SOURCE = SCRIPT.read_text()
+        MUTANTS = [
+            ("no search check", ' && { [ ! -d "$path" ] || [ -x "$path" ]; }', "", "cannot_search"),
+            ("no write check", ' && [ -w "$path" ]', "", "cannot_update"),
+            ("advice without the mode", " with mode u+rwX", "", "cannot_search"),
+        ]
+
+
+        def tests():
+            return subprocess.run(
+                ["uv", "run", "pytest", "--noconftest", "-q", "-rs", "-p", "no:cacheprovider",
+                 "tests/test_backup_app_user.py"],
+                capture_output=True, text=True,
+            )
+
+
+        clean = tests()
+        print(clean.stdout[-1500:])
+        bad = clean.returncode != 0 or "skipped" in clean.stdout
+        for name, old, new, expected in MUTANTS:
+            if SOURCE.count(old) != 1:
+                print(f"MUTANT {name}: error, {SOURCE.count(old)} matches")
+                bad = True
+                continue
+            SCRIPT.write_text(SOURCE.replace(old, new))
+            result = tests()
+            failed = [line for line in result.stdout.splitlines() if line.startswith("FAILED")]
+            killed = result.returncode == 1 and any(expected in line for line in failed)
+            print(f"MUTANT {name}: {'killed' if killed else 'survived'}", *failed, sep="\n  ")
+            bad |= not killed
+        SCRIPT.write_text(SOURCE)
+        sys.exit(bad)
+        PY
+        python3 /tmp/mutants.py
+        git diff --exit-code
