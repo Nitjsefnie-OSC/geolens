@@ -1,0 +1,463 @@
+# OSC fork CI: the previous release's queue code through a schema migration.
+# compat and clean-db are upstream ci.yml's previous-release-compat and
+# alembic-clean-db without their path gates.
+
+name: OSC rolling queue upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osc-rolling-${{ github.repository }}-${{ inputs.target_ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    name: Previous-Release Compatibility
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+
+      - name: Provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+            exit 1
+          fi
+          printf 'checked-out SHA: %s\n' "$checked_out_sha"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.10.2"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked --no-dev
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run the previous releases against this schema
+        run: scripts/previous-release-compat.sh
+        env:
+          # A fork may lack the release tags.
+          COMPAT_REMOTE: https://github.com/geolens-io/geolens.git
+
+  clean-db:
+    name: Alembic Clean-DB Upgrade
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+
+      - name: Provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+            exit 1
+          fi
+          printf 'checked-out SHA: %s\n' "$checked_out_sha"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.10.2"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Run alembic clean-DB upgrade smoke
+        run: ./backend/scripts/test_alembic_upgrade_clean_db.sh
+        env:
+          # The script reads these for the throwaway container; explicit
+          # is better than relying on bash defaults.
+          ALEMBIC_TEST_DB_PORT: 54399
+          ALEMBIC_TEST_TIMEOUT: 90
+
+  round-trip:
+    name: Queue schema down and up again
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      POSTGRES_USER: geolens
+      POSTGRES_PASSWORD: geolens_test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: postgres
+      JWT_SECRET_KEY: test-secret-key-for-ci-padding-32chars
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+
+      - name: Provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+            exit 1
+          fi
+          printf 'checked-out SHA: %s\n' "$checked_out_sha"
+
+      - name: Start PostgreSQL with PostGIS + pgvector
+        working-directory: .
+        timeout-minutes: 10
+        run: |
+          # The base-image pull inside `docker build` can hit a
+          # transient Docker Hub token-fetch reset ("failed to fetch oauth
+          # token: ... connection reset by peer"), which would evict an
+          # otherwise-clean queue entry. Retry the whole build, since that is
+          # where the pull happens.
+          for attempt in 1 2 3 4 5; do
+          docker build -t geolens-test-db -f - . <<'DOCKERFILE' && break
+          FROM postgis/postgis:18-3.6
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends postgresql-18-pgvector \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          [ "$attempt" -eq 5 ] && exit 1
+          echo "docker build failed (attempt $attempt/5), retrying in 10s..."
+          sleep 10
+          done
+          docker run -d --name test-postgres \
+            -e POSTGRES_DB=postgres \
+            -e POSTGRES_USER=geolens \
+            -e POSTGRES_PASSWORD=geolens_test \
+            -p 5432:5432 \
+            geolens-test-db
+          for i in $(seq 1 30); do
+            if docker exec test-postgres pg_isready -U geolens -d postgres >/dev/null 2>&1; then
+              echo "PostgreSQL is ready"
+              break
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 2
+          done
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.10.2"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Python dependencies
+        run: uv sync --locked
+
+      - name: Set up database extensions, roles, and schemas
+        run: |
+          PGPASSWORD=geolens_test psql -h localhost -U geolens -d postgres -c "
+            CREATE EXTENSION IF NOT EXISTS postgis;
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS unaccent;
+            CREATE SCHEMA IF NOT EXISTS catalog;
+            CREATE SCHEMA IF NOT EXISTS data;
+            ALTER DATABASE postgres SET search_path TO catalog, data, public;
+            DO \$\$ BEGIN
+              IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'geolens_reader') THEN
+                CREATE ROLE geolens_reader NOLOGIN;
+              END IF;
+            END \$\$;
+            GRANT USAGE ON SCHEMA data TO geolens_reader;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA data GRANT SELECT ON TABLES TO geolens_reader;
+          "
+
+      - name: Compare the queue schema at 0121 and at head
+        shell: bash
+        run: |
+          set -euo pipefail
+          OLD=0121_workspace_export_history
+          SHAPES="$RUNNER_TEMP/shapes"
+          mkdir -p "$SHAPES"
+
+          sql() {
+            docker exec -i test-postgres psql -X -q -At -v ON_ERROR_STOP=1 -U geolens -d postgres "$@"
+          }
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # Tables with their columns, defaults, constraints, triggers and
+          # sequences from pg_dump, then every function body, type and index.
+          shape() {
+            # pg_dump puts a random key on its \restrict lines.
+            docker exec test-postgres pg_dump -U geolens -d postgres --schema-only -t 'catalog.procrastinate_*' \
+              | sed -E '/^\\(un)?restrict /d' > "$SHAPES/$1"
+            sql >> "$SHAPES/$1" <<'SQL'
+          SELECT pg_get_functiondef(p.oid)
+            FROM pg_proc p
+           WHERE p.pronamespace = 'catalog'::regnamespace AND p.proname LIKE 'procrastinate%'
+           ORDER BY p.proname, pg_get_function_identity_arguments(p.oid);
+          SELECT 'enum', t.typname, string_agg(e.enumlabel, ', ' ORDER BY e.enumsortorder)
+            FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+           WHERE t.typnamespace = 'catalog'::regnamespace AND t.typname LIKE 'procrastinate%'
+           GROUP BY t.typname ORDER BY t.typname;
+          SELECT 'composite', c.relname, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod)
+            FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+           WHERE c.relnamespace = 'catalog'::regnamespace AND c.relkind = 'c'
+             AND c.relname LIKE 'procrastinate%' AND a.attnum > 0 AND NOT a.attisdropped
+           ORDER BY c.relname, a.attnum;
+          SELECT 'index', i.indexrelid::regclass, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid)
+            FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+           WHERE c.relnamespace = 'catalog'::regnamespace AND c.relname LIKE 'procrastinate%'
+           ORDER BY i.indexrelid::regclass::text;
+          SQL
+            for part in 'CREATE TABLE' 'CREATE OR REPLACE FUNCTION' 'enum|' 'composite|' 'index|'; do
+              count="$(grep -c "^$part" "$SHAPES/$1")" || fail "the $1 shape has no '$part'"
+              echo "$1: $count x $part"
+            done
+          }
+          same() {
+            diff -u "$SHAPES/$1" "$SHAPES/$2" || fail "the queue schema $2 differs from $1"
+            echo "$2 is identical to $1"
+          }
+          at_old() {
+            [ "$(sql -c 'SELECT version_num FROM catalog.alembic_version')" = "$OLD" ] || fail "the schema is not at $OLD"
+          }
+          job_row() {
+            sql -c "SELECT to_jsonb(j) - 'lock_mode' FROM catalog.procrastinate_jobs j WHERE id = $job"
+          }
+          same_row() {
+            [ "$(job_row)" = "$before" ] || fail "the job row changed $1: $(job_row), was $before"
+            echo "the job row is unchanged $1"
+          }
+          ordered() {
+            [ "$(sql -c "SELECT lock_mode FROM catalog.procrastinate_jobs WHERE id = $job")" = ordered ] \
+              || fail "the job's lock_mode is not ordered"
+          }
+
+          uv run alembic upgrade "$OLD"
+          at_old
+          shape old
+          job="$(sql <<'SQL'
+          SELECT unnest(procrastinate_defer_jobs_v1(ARRAY[
+            ROW('round-trip', 'probe', 3, 'a-lock', 'a-queueing-lock', '{"n": 1}', now())
+          ]::procrastinate_job_to_defer_v1[]));
+          SQL
+          )"
+          before="$(job_row)"
+          [ -n "$before" ] || fail "no job was deferred at $OLD"
+          echo "deferred at $OLD: $before"
+
+          uv run alembic upgrade heads
+          shape head
+          if cmp -s "$SHAPES/old" "$SHAPES/head"; then fail "the migration changed nothing"; fi
+          same_row "after the upgrade"
+          ordered
+
+          uv run alembic downgrade "$OLD"
+          at_old
+          shape old-again
+          same old old-again
+          same_row "after the downgrade"
+
+          uv run alembic upgrade heads
+          shape head-again
+          same head head-again
+          same_row "after the second upgrade"
+          ordered
+          echo "Queue schema: down to $OLD and up again are identical, and a waiting job survives both." >> "$GITHUB_STEP_SUMMARY"
+
+  rolling:
+    name: Previous release's queue code under the migration
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      POSTGRES_USER: geolens
+      POSTGRES_PASSWORD: geolens_test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: postgres
+      JWT_SECRET_KEY: test-secret-key-for-ci-padding-32chars
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          path: new
+          persist-credentials: false
+
+      - name: Provenance
+        shell: bash
+        working-directory: new
+        run: |
+          set -euo pipefail
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+            exit 1
+          fi
+          printf 'checked-out SHA: %s\n' "$checked_out_sha"
+
+      # main with 1.38.0 prepared, before the queue migration: procrastinate
+      # 3.11.0, schema head 0121_workspace_export_history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: geolens-io/geolens
+          ref: 23f20554faffbe5b208834ce054a8072b74e380a
+          path: old
+          persist-credentials: false
+
+      - name: Previous tree
+        working-directory: old
+        run: |
+          echo "previous (1.38.0 as prepared, procrastinate 3.11.0): $(git rev-parse HEAD)"
+
+      # The probe script, from the commit this workflow runs from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: Nitjsefnie-OSC/geolens
+          ref: ${{ github.sha }}
+          path: ci
+          sparse-checkout: .github/osc
+          persist-credentials: false
+
+      - name: Start PostgreSQL with PostGIS + pgvector
+        timeout-minutes: 10
+        run: |
+          # The base-image pull inside `docker build` can hit a
+          # transient Docker Hub token-fetch reset ("failed to fetch oauth
+          # token: ... connection reset by peer"), which would evict an
+          # otherwise-clean queue entry. Retry the whole build, since that is
+          # where the pull happens.
+          for attempt in 1 2 3 4 5; do
+          docker build -t geolens-test-db -f - . <<'DOCKERFILE' && break
+          FROM postgis/postgis:18-3.6
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends postgresql-18-pgvector \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          [ "$attempt" -eq 5 ] && exit 1
+          echo "docker build failed (attempt $attempt/5), retrying in 10s..."
+          sleep 10
+          done
+          docker run -d --name test-postgres \
+            -e POSTGRES_DB=postgres \
+            -e POSTGRES_USER=geolens \
+            -e POSTGRES_PASSWORD=geolens_test \
+            -p 5432:5432 \
+            geolens-test-db
+          for i in $(seq 1 30); do
+            if docker exec test-postgres pg_isready -U geolens -d postgres >/dev/null 2>&1; then
+              echo "PostgreSQL is ready"
+              break
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 2
+          done
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.10.2"
+          enable-cache: true
+          cache-dependency-glob: "*/backend/uv.lock"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install the previous tree's dependencies
+        working-directory: old/backend
+        run: uv sync --locked
+
+      - name: Install the target's dependencies
+        working-directory: new/backend
+        run: uv sync --locked
+
+      - name: Set up database extensions, roles, and schemas
+        run: |
+          PGPASSWORD=geolens_test psql -h localhost -U geolens -d postgres -c "
+            CREATE EXTENSION IF NOT EXISTS postgis;
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS unaccent;
+            CREATE SCHEMA IF NOT EXISTS catalog;
+            CREATE SCHEMA IF NOT EXISTS data;
+            ALTER DATABASE postgres SET search_path TO catalog, data, public;
+            DO \$\$ BEGIN
+              IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'geolens_reader') THEN
+                CREATE ROLE geolens_reader NOLOGIN;
+              END IF;
+            END \$\$;
+            GRANT USAGE ON SCHEMA data TO geolens_reader;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA data GRANT SELECT ON TABLES TO geolens_reader;
+          "
+
+      - name: Migrate to the previous tree's schema
+        working-directory: old/backend
+        run: uv run alembic upgrade heads
+
+      - name: Upgrade under the running queue
+        run: >-
+          new/backend/.venv/bin/python ci/.github/osc/rolling_queue.py run
+          --old old/backend --new new/backend --out "$RUNNER_TEMP/rolling"
+
+      - name: PostgreSQL log
+        if: failure()
+        run: docker logs --tail 200 test-postgres
+
+      - name: Upload the process logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: rolling-queue-logs
+          path: ${{ runner.temp }}/rolling
