@@ -124,7 +124,7 @@ def build_app(journal, *, periodic):
     return app, work, fails_once
 
 
-async def work_queue(label, journal, *, drain=False):
+async def work_queue(label, journal, *, drain=False, concurrency=2, polling=1.0):
     # The drain takes what is there and leaves. Without the periodic task it
     # adds nothing of its own.
     app, _, _ = build_app(journal, periodic=not drain)
@@ -133,9 +133,10 @@ async def work_queue(label, journal, *, drain=False):
         await app.run_worker_async(
             queues=[QUEUE],
             name=label,
-            # Fewer than the deferrers' bursts, so one worker can't take them all.
-            concurrency=2,
-            fetch_job_polling_interval=1.0,
+            # The default is less than defer_jobs' bursts, so one worker can't
+            # take them all.
+            concurrency=concurrency,
+            fetch_job_polling_interval=polling,
             wait=not drain,
         )
 
@@ -183,7 +184,8 @@ async def defer_jobs(label, journal):
                     journal.write("deferred", kind="queueing lock", ids=ids)
 
 
-def child(role, label, out):
+def open_journal(role, label, out):
+    """Set up a child's log and journal, once it has the right procrastinate."""
     handler = logging.StreamHandler()
     handler.setFormatter(
         LogFormatter("%(levelname)s %(asctime)s %(name)s: %(message)s")
@@ -193,6 +195,11 @@ def child(role, label, out):
     installed = version("procrastinate")
     if not re.fullmatch(PROCRASTINATE[label], installed):
         raise RuntimeError(f"the {label} tree runs procrastinate {installed}")
+    return journal
+
+
+def child(role, label, out):
+    journal = open_journal(role, label, out)
     if role == "deferrer":
         asyncio.run(defer_jobs(label, journal))
     else:
@@ -535,6 +542,12 @@ def report(table, failures, marks):
             summary.write(text)
 
 
+def print_tails(out):
+    for log in sorted(out.glob("*.log")):
+        tail = log.read_text(errors="replace").splitlines()[-60:]
+        print(f"--- {log.name}, last lines", *tail, sep="\n")
+
+
 def drive(old, new, out):
     out.mkdir(parents=True)
     probe = Probe({"old": old.resolve(), "new": new.resolve()}, out.resolve())
@@ -549,9 +562,7 @@ def drive(old, new, out):
     failures += probe.process_failures()
     report(table, failures, probe.marks)
     if failures:
-        for log in sorted(out.glob("*.log")):
-            tail = log.read_text(errors="replace").splitlines()[-60:]
-            print(f"--- {log.name}, last lines", *tail, sep="\n")
+        print_tails(out)
         sys.exit(1)
 
 

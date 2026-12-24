@@ -468,15 +468,7 @@ def time_migration(number, label, new):
                 print(result.stdout)
                 raise NotMeasured(f"alembic {step[0]} exited {result.returncode}")
     time.sleep(2)  # for the container's log to catch up
-    log = subprocess.run(
-        ["docker", "logs", "test-postgres"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=True,
-    ).stdout
-    spans = list(lock_spans(log, database))
+    spans = list(lock_spans(server_log(), database))
     if len(spans) != MIGRATIONS:
         raise NotMeasured(f"found {len(spans)} of {MIGRATIONS} upgrades in the log")
     issued = ", ".join(f"{span[0]:.0f}" for span in spans)
@@ -488,11 +480,23 @@ def time_migration(number, label, new):
         print(f"run {run}: {'; '.join(span[2])}")
 
 
-def log_statements():
+def server_log(since=None):
+    """The container's log, all of it or from a Unix time on."""
+    return subprocess.run(
+        ["docker", "logs", *(["--since", since] if since else []), "test-postgres"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=True,
+    ).stdout
+
+
+def log_statements(duration="on"):
     with session("template1") as admin:
         for setting, value in {
             "log_statement": "all",
-            "log_duration": "on",
+            "log_duration": duration,
             "log_timezone": "UTC",
             "log_line_prefix": "%m [%p] %d ",
         }.items():
