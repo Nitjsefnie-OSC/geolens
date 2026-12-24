@@ -1447,10 +1447,20 @@ jobs:
         [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
         echo "PASS 1. 1.37.0 with its own options backs up; the export stores the files as $(owners)"
 
-        if run "${common[@]}" "${newer[@]}" new:probe; then fail "the new image worked"; fi
-        grep 'ERROR: uid 1001 cannot' /tmp/log || fail "no refusal"
+        sleep 1
+        run "${common[@]}" "${newer[@]}" new:probe || fail "the new image on storage only root can write"
+        grep 'WARNING: uid 1001 cannot .* still run as root' /tmp/log || fail "no warning"
+        if grep 'ERROR:' /tmp/log; then fail "an error beside the warning"; fi
+        grep -q 'Backup cycle complete' /tmp/log || fail "no complete cycle"
         [ "$(owners)" = 65534:65534 ] || fail "owners $(owners)"
-        echo "PASS 2. the new image refuses to start, names the path and changes no owner"
+        [ "$(sets)" = 2 ] || fail "$(sets) sets, not 2"
+        echo "PASS 2. the new image warns, keeps backing up as root and changes no owner"
+
+        give 1234:1234
+        if run "${common[@]}" "${newer[@]}" new:probe; then fail "the new image worked on storage that refuses both users"; fi
+        grep 'ERROR: uid 1001 cannot' /tmp/log || fail "no refusal"
+        [ "$(owners)" = 1234:1234 ] || fail "owners $(owners)"
+        echo "PASS 2b. where root can't write either, the new image names the path, exits and changes no owner"
 
         give 1001:1001
         before=$(sets); sleep 1
@@ -1476,4 +1486,4 @@ jobs:
         sleep 1
         run "${common[@]}" "${newer[@]}" old:probe || fail "1.37.0 with the new options after the owner came back"
         echo "PASS 6. with the previous owner back, 1.37.0 backs up with either set of options"
-        echo "PASS all 6 legs"
+        echo "PASS all 7 legs"
