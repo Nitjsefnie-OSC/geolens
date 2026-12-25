@@ -1,5 +1,6 @@
 # Probe for branch feat/2936-read-timeout: the read-limit tests against the base
-# versions of the files the limit changes (red) and against the head (green).
+# versions of the files the limit changes (red), against the head (green) and
+# against one planted defect a leg (red).
 name: OSC probe read timeout
 
 on:
@@ -25,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [base-app, head]
+        leg: [base-app, head, m-listener, m-hold, m-lift-early, m-lift-none, m-stream, m-mark]
     defaults:
       run:
         working-directory: backend
@@ -69,6 +70,34 @@ jobs:
           backend/app/modules/catalog/datasets/api/router_data.py \
           backend/app/processing/ingest/metadata_quality.py
         git status --short | head -20
+    - name: Plant one defect
+      if: startsWith(matrix.leg, 'm-')
+      working-directory: .
+      run: |
+        python3 - "${{ matrix.leg }}" <<'PY'
+        import sys
+        T = "backend/app/core/statement_timeout.py"
+        R = "backend/app/modules/catalog/datasets/api/router_data.py"
+        LIFT = "    if refresh:\n        await lift_read_deadline(db)\n"
+        GUARD = (
+            "        await check_dataset_write_access(db, dataset, dataset_id, user)\n\n"
+            "    validation = await run_validation(db, dataset.record, dataset)\n"
+        )
+        plants = {
+            "m-listener": (T, "current_deadline_ms(snapshot=is_snapshot_connection(conn))", "current_deadline_ms()"),
+            "m-hold": (T, "current_deadline_ms(snapshot=is_snapshot_session(db))", "current_deadline_ms()"),
+            "m-lift-early": (R, GUARD, "        await lift_read_deadline(db)\n" + GUARD),
+            "m-lift-none": (R, LIFT, ""),
+            "m-stream": ("backend/app/standards/ogc/router.py", "current_deadline_ms()", "current_deadline_ms(snapshot=True)"),
+            "m-mark": (T, "            and is_snapshot_connection(context.connection)\n", ""),
+        }
+        path, old, new = plants[sys.argv[1]]
+        source = open(path).read()
+        assert source.count(old) == 1, source.count(old)
+        changed = source.replace(old, new)
+        open(path, "w").write(changed)
+        PY
+        git diff
     - name: Start PostgreSQL with PostGIS + pgvector
       working-directory: .
       timeout-minutes: 10
