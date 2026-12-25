@@ -262,6 +262,8 @@ jobs:
                 f"ALTER FOREIGN TABLE data.{foreign} OWNER TO {login.name}",
                 f"CREATE VIEW data.{foreign}_v AS SELECT * FROM data.{foreign}",
                 f"ALTER VIEW data.{foreign}_v OWNER TO {login.name}",
+                f"CREATE VIEW data.{foreign}_i WITH (security_invoker) AS SELECT * FROM data.{foreign}",
+                f"ALTER VIEW data.{foreign}_i OWNER TO {login.name}",
             )
             admin_id = await get_user_id(db, "admin")
             dataset = await create_dataset(
@@ -270,8 +272,14 @@ jobs:
             over = await create_dataset(
                 db, created_by=admin_id, table_name=f"{foreign}_v", source_format=None, feature_count=3
             )
+            invoker = await create_dataset(
+                db, created_by=admin_id, table_name=f"{foreign}_i", source_format=None, feature_count=3
+            )
             try:
                 for fmt in ("geojson", "parquet", "kml"):
+                    got = await _outcome(client, invoker, fmt)
+                    print("unmapped invoker view", login.name, fmt, got)
+                    assert not hasattr(got, "content")
                     with capture_logs() as logs:
                         got = await _outcome(client, dataset, fmt)
                     print("unmapped", login.name, fmt, got, _failed_checks(logs))
@@ -293,6 +301,9 @@ jobs:
                 )
                 assert not [r for r in (await db.execute(text(_LIST))).all() if r[1] == server]
                 await db.commit()
+                for fmt in ("geojson", "parquet", "kml"):
+                    got = await _outcome(client, invoker, fmt)
+                    assert len(_features(fmt, got.content, tmp_path)) == 3
                 for fmt in ("geojson", "parquet", "kml", "gpkg"):
                     for where in (None, "name = 'alpha'"):
                         with capture_logs() as logs:
@@ -317,7 +328,8 @@ jobs:
                 _FALLBACK_ROWS, owner=login, extra="data.shout(t.name) AS loud"
             )
             dataset = SimpleNamespace(id=dataset.id, table_name=dataset.table_name)
-            check = _CHECK.replace("<table>", dataset.table_name).split(";")[1:3]
+            check = _CHECK.replace("<table>", dataset.table_name).split(";")[1:4]
+            assert "row_security" in check[1] and "SELECT" in check[2]
 
             async def _read_as_documented():
                 try:
@@ -350,6 +362,24 @@ jobs:
             finally:
                 await db.rollback()
                 await _run(db, "DROP FUNCTION data.shout(text) CASCADE")
+
+
+        async def test_the_check_names_a_policy(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
+            db = test_db_session
+            dataset, table = await make_layer(owner=login, extra="")
+            await _run(
+                db,
+                f"ALTER TABLE data.{table} ENABLE ROW LEVEL SECURITY",
+                f"CREATE POLICY one_row ON data.{table} USING (name = 'alpha')",
+            )
+            with pytest.raises(DBAPIError, match="row-level security policy"):
+                for statement in _CHECK.replace("<table>", table).split(";")[1:4]:
+                    await db.execute(text(statement))
+            await db.rollback()
+            with capture_logs() as logs:
+                got = await _outcome(client, dataset, "geojson")
+            assert len(_features("geojson", got.content, tmp_path)) == 2
+            assert _failed_checks(logs) == ["row_security"]
 
 
         async def test_function_reading_another_table(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
@@ -421,7 +451,8 @@ jobs:
       run: |
         timeout 1200 uv run pytest -v -n 4 -p no:cacheprovider --tb=short \
           tests/test_export_reader_role.py tests/test_export_selection.py \
-          tests/test_export_request_budget.py tests/test_export_where_type_error.py
+          tests/test_export_request_budget.py tests/test_export_where_type_error.py \
+          tests/test_export_parquet_row_stream_budget_1778.py
     - name: Through PgBouncer 1.20
       if: always() && (matrix.leg == 'head' || matrix.leg == 'base-app')
       env:
@@ -458,6 +489,21 @@ jobs:
         from pathlib import Path
 
         ROOT = Path("app/processing/export")
+        _PARQUET_CALL = """        return await export_parquet(
+                    db,
+                    source.table_name,
+                    source.title,
+                    schema=schema,
+                    plan=parquet_plan,
+                    ordered=ordered,
+                    deadline=deadline,
+                    as_reader=as_reader,
+                )
+        """
+        _PARQUET_SWITCH_OUTSIDE = (
+            "        async with export_reader(db, source.table_name, schema=schema, as_reader=as_reader):\n"
+            + "".join("    " + line + "\n" for line in _PARQUET_CALL.splitlines())
+        ).replace("as_reader=as_reader,\n", "as_reader=False,\n")
         CASES = [
             ("ogr.py", "[_KEEP_LAYER_NAME_SQL, *READER_SETTINGS]", "[*READER_SETTINGS]", "keeps_its_name"),
             ("ogr.py", '        f"SET LOCAL statement_timeout = {int(timeout_seconds * 1000)}",\n', "", "statement_timeout_stops or tenant_export"),
@@ -467,8 +513,11 @@ jobs:
             ("reader.py", "            if found.is_view:\n                await db.execute(plan_view)\n            if not found.policies_apply:", "            if not found.policies_apply:", "row_level_security"),
             ("reader.py", "            if not found.policies_apply:", "            if True:", "row_level_security"),
             ("reader.py", "        if savepoint.is_active:\n            await savepoint.rollback()", "        pass", "login_is_back"),
-            ("selection.py", "                    as_reader = await reader_can_create_views(db)", "                    await reader_can_create_views(db)", "without_temporary"),
-            ("selection.py", "as_reader=as_reader\n        ):\n            return await export_parquet(", "as_reader=False\n        ):\n            return await export_parquet(", "every_format and parquet"),
+            ("router.py", "temporary_views=format in KML_FORMATS", "temporary_views=False", "cannot_create_temporary_views or one_answer_decides"),
+            ("reader.py", "if found.may_create_views or not temporary_views:", "if True:", "cannot_create_temporary_views or kml_fallback_exports"),
+            ("reader.py", "if found.may_create_views or not temporary_views:", "if found.may_create_views:", "cannot_create_temporary_views"),
+            ("selection.py", _PARQUET_CALL, _PARQUET_SWITCH_OUTSIDE, "failed_switch_back"),
+            ("selection.py", _PARQUET_CALL, _PARQUET_CALL.replace("as_reader=as_reader", "as_reader=False"), "every_format and parquet"),
             ("selection.py", "schema=schema, as_reader=as_reader\n            ):\n                kml_repair", "schema=schema, as_reader=False\n            ):\n                kml_repair", "repaired_kml"),
             ("reader.py", "for statement in READER_SETTINGS:", "for statement in READER_SETTINGS[:1]:", "after_the_geoparquet_plan"),
             ("reader.py", "if as_reader is False or is_multi_tenant():", "if as_reader is False:", "never_tries_the_shared_reader"),
@@ -482,7 +531,8 @@ jobs:
             try:
                 run = subprocess.run(
                     [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "no:cacheprovider", "--tb=line",
-                     "tests/test_export_reader_role.py", "tests/test_export_selection.py", "-k", pick],
+                     "tests/test_export_reader_role.py", "tests/test_export_selection.py",
+                     "tests/test_export_parquet_row_stream_budget_1778.py", "-k", pick],
                     capture_output=True, text=True,
                 )
             finally:
