@@ -1,6 +1,7 @@
 # Probe for branch 4210-export-reader-role: the export tests against the base
 # application code (red) and against the head (green), on two GDAL versions,
-# through two PgBouncer versions, and the upgrade guide's SQL.
+# through two PgBouncer versions, the upgrade guide's SQL, and the missing-grant
+# test against a reader that skips its grant check.
 name: OSC probe export reader role
 
 on:
@@ -11,11 +12,11 @@ on:
         required: true
         type: string
       base_ref:
-        description: 'Commit whose backend/app the red leg runs'
+        description: 'Commit whose backend/app the base-app leg runs, or whose missing-grant test the grant leg runs'
         required: true
         type: string
       legs:
-        description: 'JSON array: base-app, head, head-debian-gdal, guide'
+        description: 'JSON array: base-app, head, head-debian-gdal, guide, grant (base_ref: the previous PR head)'
         default: '["base-app", "head", "head-debian-gdal"]'
         required: false
         type: string
@@ -159,6 +160,7 @@ jobs:
     - name: Run migrations
       run: uv run alembic upgrade heads
     - name: Start two transaction-mode PgBouncers, one server connection each
+      if: matrix.leg != 'grant'
       working-directory: .
       run: |
         set -euo pipefail
@@ -211,10 +213,13 @@ jobs:
         from tests.repo_paths import repo_root
         from tests.test_export_reader_role import (  # noqa: F401
             _FALLBACK_ROWS,
+            _READER,
             _export,
             _failed_checks,
             _features,
+            _read_by,
             _run,
+            _sessions,
             app_login,
             login,
             make_layer,
@@ -226,7 +231,9 @@ jobs:
 
         _DOC = (repo_root(__file__) / "UPGRADING.md").read_text()
         _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n## ")[0]
-        _LIST, _MARK, _CONNECT, _HAVE, _DROP, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
+        _LIST, _MARK, _CONNECT, _HAVE, _DROP, _MAP, _GRANT, _VIEWS, _CHECK, _COUNT = re.findall(
+            r"```sql\n(.*?)```", _SECTION, re.S
+        )
 
 
         async def _outcome(client, dataset, fmt, **kw):
@@ -235,6 +242,16 @@ jobs:
             except DBAPIError as exc:
                 return sqlstate(exc)
             return resp if resp.status_code == 200 else resp.status_code
+
+
+        async def _new_version(db, *datasets):
+            """Keep a cached file from answering the next request."""
+            for dataset in datasets:
+                await _run(
+                    db,
+                    f"UPDATE catalog.datasets SET tile_cache_version = tile_cache_version + 1 "
+                    f"WHERE id = '{dataset.id}'",
+                )
 
 
         async def test_foreign_table(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
@@ -293,12 +310,12 @@ jobs:
                 await db.commit()
                 print("listed", listed)
                 assert [(str(r[0]), r[1]) for r in listed if r[1] == server]
-                await _run(
-                    db,
+                own = (
                     _MAP.replace("<server>", server)
                     .replace("<remote user>", admin.username)
-                    .replace("<remote password>", admin.password),
+                    .replace("<remote password>", admin.password)
                 )
+                await _run(db, own)
                 assert not [r for r in (await db.execute(text(_LIST))).all() if r[1] == server]
                 await db.commit()
                 for fmt in ("geojson", "parquet", "kml"):
@@ -310,6 +327,40 @@ jobs:
                             got = await _outcome(client, dataset, fmt, where=where)
                         assert len(_features(fmt, got.content, tmp_path)) == (1 if where else 3)
                         assert _failed_checks(logs) == []
+                # A failure between two successes shows that neither file came from the cache.
+                public = f"USER MAPPING FOR PUBLIC SERVER {server}"
+                for step, statements, covered in (
+                    (
+                        "PUBLIC, no password",
+                        [
+                            _DROP.replace("<server>", server),
+                            f"CREATE {public} OPTIONS (user '{admin.username}')",
+                        ],
+                        False,
+                    ),
+                    (
+                        "PUBLIC, password",
+                        [f"ALTER {public} OPTIONS (ADD password '{admin.password}')"],
+                        True,
+                    ),
+                    ("PUBLIC, password dropped", [f"ALTER {public} OPTIONS (DROP password)"], False),
+                    ("PUBLIC, no password, and the role's own", [own], True),
+                ):
+                    await _run(db, *statements)
+                    await _new_version(db, dataset, invoker)
+                    listed = [r for r in (await db.execute(text(_LIST))).all() if r[1] == server]
+                    await db.commit()
+                    print(step, login.name, "listed", listed)
+                    assert bool(listed) is not covered, step
+                    for fmt in ("geojson", "parquet", "kml"):
+                        for layer in (dataset, invoker):
+                            with capture_logs() as logs:
+                                got = await _outcome(client, layer, fmt)
+                            print(step, login.name, fmt, layer.table_name, got, _failed_checks(logs))
+                            assert hasattr(got, "content") is covered, step
+                            if covered:
+                                assert len(_features(fmt, got.content, tmp_path)) == 3
+                                assert _failed_checks(logs) == []
             finally:
                 await db.rollback()
                 await _run(db, f"DROP SERVER {server} CASCADE")
@@ -362,6 +413,59 @@ jobs:
             finally:
                 await db.rollback()
                 await _run(db, "DROP FUNCTION data.shout(text) CASCADE")
+
+
+        async def _counts(url, table, login):  # noqa: F811
+            """The guide's count comparison, connected as ``url``: as the role, then as the login."""
+            block = _COUNT.replace("<table>", table).replace("<login>", login.name)
+            begin, *statements, rollback, rest = (part.strip() for part in block.split(";"))
+            assert (begin, rollback, rest) == ("BEGIN", "ROLLBACK", "")
+            counts = []
+            async with _sessions(url)() as session:
+                for statement in statements:
+                    result = await session.execute(text(statement))
+                    if statement.startswith("SELECT"):
+                        counts.append(result.scalar_one())
+                await session.rollback()
+            return counts
+
+
+        async def test_a_view_on_current_user(
+            client, login, superuser, make_layer, test_db_session, tmp_path  # noqa: F811
+        ):
+            db = test_db_session
+            dataset, table = await make_layer(
+                _FALLBACK_ROWS, owner=login, where=f"current_user = '{login.name}'"
+            )
+            view = dataset.table_name
+            for url in (superuser.url, login.url):
+                assert await _counts(url, view, login) == [0, 3]
+            for fmt in ("geojson", "parquet", "kml"):
+                with capture_logs() as logs:
+                    got = await _outcome(client, dataset, fmt)
+                print("login only", login.name, fmt, got, _failed_checks(logs))
+                assert _failed_checks(logs) == []
+                # GDAL may refuse to open a KML file that has no placemark.
+                if fmt == "kml":
+                    assert b"<kml" in got.content and b"<Placemark" not in got.content
+                else:
+                    assert _features(fmt, got.content, tmp_path) == []
+            await _run(
+                db,
+                f"CREATE OR REPLACE VIEW data.{view} AS "
+                f"SELECT t.*, current_user::text AS read_as FROM data.{table} AS t "
+                f"WHERE current_user IN ('{login.name}', '{_READER}')",
+            )
+            await _new_version(db, dataset)
+            for url in (superuser.url, login.url):
+                assert await _counts(url, view, login) == [3, 3]
+            for fmt in ("geojson", "parquet", "kml"):
+                with capture_logs() as logs:
+                    got = await _outcome(client, dataset, fmt)
+                assert _failed_checks(logs) == []
+                features = _features(fmt, got.content, tmp_path)
+                assert len(features) == 3
+                assert _read_by(features) == {(name, _READER) for name, _wkt in _FALLBACK_ROWS}
 
 
         async def test_the_check_names_a_policy(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
@@ -548,6 +652,90 @@ jobs:
         sys.exit(1 if survived else 0)
         BITE
         uv run python /tmp/bite.py
+    - name: The missing-grant test bites on a plain table, and did not before
+      if: matrix.leg == 'grant'
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+      run: |
+        cat > /tmp/grant.py <<'GRANT'
+        """Drop the reader's table grant check: only the plain-table cases of the new test see it."""
+
+        import os
+        import subprocess
+        import sys
+        import xml.etree.ElementTree as ET
+        from itertools import product
+        from pathlib import Path
+
+        READER = Path("app/processing/export/reader.py")
+        TESTS = Path("tests/test_export_reader_role.py")
+        OLD, NEW = "if found.may_select:", "if True:"
+        VIEWS = ("dataset", "table_below_an_invoker_view")
+
+
+        def cases(relations, outcome):
+            return {
+                f"test_a_missing_grant_falls_back_to_the_login[{login}-{on}-{fmt}]": outcome
+                for login, on, fmt in product(
+                    ("superuser", "app_login"), relations, ("geojson", "parquet", "kml")
+                )
+            }
+
+
+        def as_stated(step, expected):
+            report = Path(f"/tmp/grant-{step}.xml")
+            run = subprocess.run(
+                [sys.executable, "-m", "pytest", "-n", "2", "-p", "no:cacheprovider", "--tb=short",
+                 f"--junitxml={report}", str(TESTS), "-k", "missing_grant"],
+                capture_output=True, text=True,
+            )
+            outcomes, reasons = {}, []
+            for case in ET.parse(report).iter("testcase") if report.exists() else ():
+                name = case.get("name")
+                bad = [child for child in case if child.tag in ("failure", "error", "skipped")]
+                # A test that fails and then errors in teardown has two entries.
+                for outcome in [child.tag for child in bad] or ["passed"]:
+                    outcomes[name] = outcome if name not in outcomes else f"{outcomes[name]}+{outcome}"
+                reasons += [f"{child.tag} {name}: {(child.get('message') or '')[:300]!r}" for child in bad]
+            good = outcomes == expected
+            counts = list(outcomes.values())
+            print(
+                f"GRANT {step}: {counts.count('passed')} passed {counts.count('failure')} failed "
+                f"{'as stated' if good else 'NOT AS STATED'}",
+                flush=True,
+            )
+            for reason in reasons:
+                print("   ", reason)
+            if not good:
+                for name in sorted(outcomes.keys() | expected.keys()):
+                    if outcomes.get(name) != expected.get(name):
+                        print("    expected", expected.get(name), "got", outcomes.get(name), name)
+                print(run.stdout[-6000:], run.stderr[-2000:], flush=True)
+            return good
+
+
+        old_tests = subprocess.run(
+            ["git", "show", f"{os.environ['BASE_REF']}:./{TESTS}"], check=True, capture_output=True
+        ).stdout
+        reader, tests = READER.read_bytes(), TESTS.read_bytes()
+        assert reader.count(OLD.encode()) == 1
+        assert b"plain_table" in tests and b"plain_table" not in old_tests
+        results = []
+        try:
+            results.append(as_stated("head", cases((*VIEWS, "plain_table"), "passed")))
+            READER.write_bytes(reader.replace(OLD.encode(), NEW.encode()))
+            results.append(
+                as_stated("mutant", cases(VIEWS, "passed") | cases(("plain_table",), "failure"))
+            )
+            TESTS.write_bytes(old_tests)
+            results.append(as_stated("mutant-with-the-old-tests", cases(VIEWS, "passed")))
+        finally:
+            READER.write_bytes(reader)
+            TESTS.write_bytes(tests)
+        subprocess.run(["git", "diff", "--exit-code", "HEAD", "--", str(READER), str(TESTS)], check=True)
+        sys.exit(0 if all(results) else 1)
+        GRANT
+        uv run python /tmp/grant.py
     - name: What a backup and a restore keep of the guide's steps
       if: always() && (matrix.leg == 'head' || matrix.leg == 'guide')
       run: |
@@ -593,7 +781,7 @@ jobs:
 
 
         SECTION = Path("../UPGRADING.md").read_text().split("## Exports read as geolens_reader\n")[1]
-        LIST, MARK, CONNECT, HAVE, DROP, MAP, GRANT, CHECK = re.findall(
+        LIST, MARK, CONNECT, HAVE, DROP, MAP, GRANT, VIEWS, CHECK, COUNT = re.findall(
             r"```sql\n(.*?)```", SECTION.split("\n## ")[0], re.S
         )
         MAPPING = (
@@ -680,6 +868,70 @@ jobs:
             # The grant outlives another reconciliation, so it can be made before an upgrade.
             assert reconcile(SRC).returncode == 0
             assert sql(SRC, "SELECT has_function_privilege('geolens_reader', 'data.guide_f(text)', 'EXECUTE')") == [(True,)]
+
+
+        def test_the_servers_owner_lists_a_foreign_table_without_a_usable_mapping():
+            public = "USER MAPPING FOR PUBLIC SERVER guide_srv"
+            sql(
+                SRC, *SERVER,
+                CONNECT.replace("<database>", SRC).replace("<login>", "guide_owner"),
+                "ALTER SERVER guide_srv OWNER TO guide_owner",
+                "CREATE FOREIGN TABLE data.guide_ft (gid int) SERVER guide_srv",
+            )
+
+            def listed():
+                rows = as_login(SRC, "guide_owner", LIST)
+                return [(table.split(".")[-1], server) for table, server in rows]
+
+            assert as_login(
+                SRC, "guide_owner", "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+            ) == [(False,)]
+            assert listed() == [("guide_ft", "guide_srv")]
+            as_login(SRC, "guide_owner", f"CREATE {public} OPTIONS (user 'remote')")
+            assert listed() == [("guide_ft", "guide_srv")]
+            as_login(SRC, "guide_owner", f"ALTER {public} OPTIONS (ADD password 'placeholder')")
+            assert listed() == []
+            as_login(SRC, "guide_owner", f"DROP {public}")
+            assert listed() == [("guide_ft", "guide_srv")]
+            as_login(SRC, "guide_owner", MAPPING)
+            assert as_login(SRC, "guide_owner", HAVE) == [("guide_srv", None)]
+            assert listed() == []
+
+
+        def test_the_views_that_check_the_role_are_listed():
+            # Every view has a column named "user", which is no role check.
+            checks = {
+                "gv_current_user": "current_user = 'x'",
+                "gv_current_role": "current_role = 'x'",
+                "gv_user": "user = 'x'",
+                "gv_session_user": "session_user = 'x'",
+                "gv_plain": "true",
+            }
+            try:
+                sql(
+                    SRC,
+                    CONNECT.replace("<database>", SRC).replace("<login>", "guide_tiles"),
+                    *(
+                        f'CREATE VIEW data.{name} AS SELECT 1 AS "user" WHERE {check}'
+                        for name, check in checks.items()
+                    ),
+                    "CREATE SCHEMA guide_nested",
+                    "CREATE VIEW guide_nested.gv_nested AS SELECT 1 AS \"user\" WHERE current_user = 'x'",
+                    "CREATE VIEW data.gv_over_nested AS SELECT * FROM guide_nested.gv_nested",
+                )
+                owned = "SELECT count(*) FROM pg_class WHERE relowner = 'guide_tiles'::regrole"
+                assert as_login(SRC, "guide_tiles", owned) == [(0,)]
+                for rows in (sql(SRC, VIEWS), as_login(SRC, "guide_tiles", VIEWS)):
+                    print("views", rows)
+                    assert sorted(
+                        name.split(".")[-1] for (name,) in rows if "gv_" in name
+                    ) == ["gv_current_role", "gv_current_user", "gv_nested", "gv_user"]
+            finally:
+                sql(
+                    SRC,
+                    "DROP SCHEMA IF EXISTS guide_nested CASCADE",
+                    *(f"DROP VIEW IF EXISTS data.{name}" for name in checks),
+                )
 
 
         @pytest.mark.parametrize("runtime", ["", "guide_app"])
