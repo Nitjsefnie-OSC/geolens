@@ -226,7 +226,7 @@ jobs:
 
         _DOC = (repo_root(__file__) / "UPGRADING.md").read_text()
         _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n## ")[0]
-        _LIST, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
+        _LIST, _MARK, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
 
 
         async def _outcome(client, dataset, fmt, **kw):
@@ -417,13 +417,13 @@ jobs:
                 await _run(db, "DROP SCHEMA ogr_system_tables CASCADE")
         PROBE
     - name: New and changed tests
-      if: matrix.leg != 'head-debian-gdal'
+      if: matrix.leg == 'head' || matrix.leg == 'base-app'
       run: |
         timeout 1200 uv run pytest -v -n 4 -p no:cacheprovider --tb=short \
           tests/test_export_reader_role.py tests/test_export_selection.py \
           tests/test_export_request_budget.py tests/test_export_where_type_error.py
     - name: Through PgBouncer 1.20
-      if: always() && matrix.leg != 'head-debian-gdal'
+      if: always() && (matrix.leg == 'head' || matrix.leg == 'base-app')
       env:
         GEOLENS_TEST_PGBOUNCER_PORT: '6432'
       run: uv run pytest -v -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k PgBouncer
@@ -498,7 +498,7 @@ jobs:
         BITE
         uv run python /tmp/bite.py
     - name: What a backup and a restore keep of the guide's steps
-      if: always() && matrix.leg == 'head'
+      if: always() && (matrix.leg == 'head' || matrix.leg == 'guide')
       run: |
         cat > /tmp/test_zz_restore.py <<'RESTORE'
         """Probe: what a dump with the backup flags and a restore keep of the guide's steps."""
@@ -540,24 +540,60 @@ jobs:
         )
 
 
+        MARK = "SELECT shobj_description('geolens_reader'::regrole, 'pg_authid')"
+        MAPPING = (
+            "CREATE USER MAPPING FOR geolens_reader SERVER guide_srv "
+            "OPTIONS (user 'remote', password 'placeholder')"
+        )
+        SERVER = (
+            "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+            "DROP SERVER IF EXISTS guide_srv CASCADE",
+            "CREATE SERVER guide_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+        )
+
+
+        def reconcile(db, runtime=""):
+            subprocess.run(
+                ["docker", "cp", "../scripts/lib/configure-runtime-db-role.sh",
+                 "test-postgres:/tmp/configure"], check=True,
+            )
+            env = dict(POSTGRES_USER="geolens", POSTGRES_DB=db, POSTGRES_PASSWORD="geolens_test")
+            if runtime:
+                env |= dict(
+                    GEOLENS_RUNTIME_DB_ROLE=runtime,
+                    GEOLENS_RUNTIME_DB_PASSWORD="placeholder-placeholder-placeholder-0",
+                )
+            return in_db_container("bash /tmp/configure", **env)
+
+
+        def test_a_mapping_blocks_the_reconciler_only_on_an_unmarked_role():
+            sql(SRC, *SERVER)
+            assert sql(SRC, MARK) == [(None,)]
+            sql(SRC, MAPPING)
+            refused = reconcile(SRC)
+            assert refused.returncode != 0 and "not safe to adopt" in refused.stderr
+            sql(SRC, "DROP USER MAPPING FOR geolens_reader SERVER guide_srv")
+            assert reconcile(SRC).returncode == 0
+            assert sql(SRC, MARK) == [("geolens-managed-reader-role:v1",)]
+            sql(SRC, MAPPING)
+            assert reconcile(SRC).returncode == 0
+
+
         @pytest.mark.parametrize("runtime", ["", "guide_app"])
         def test_restore(runtime):
             sql(SRC, f"DROP DATABASE IF EXISTS {DST} WITH (FORCE)", f"CREATE DATABASE {DST}")
             sql(
                 SRC,
-                "DROP SERVER IF EXISTS guide_srv CASCADE",
+                *SERVER,
+                MAPPING,
                 "DROP TABLE IF EXISTS data.plain",
                 "DROP FUNCTION IF EXISTS data.shout(text)",
-                "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
                 "CREATE TABLE data.plain (gid int)",
                 "GRANT USAGE ON SCHEMA data TO geolens_reader",
                 "GRANT SELECT ON data.plain TO geolens_reader",
                 "CREATE FUNCTION data.shout(t text) RETURNS text LANGUAGE sql AS 'SELECT upper(t)'",
                 "REVOKE ALL ON FUNCTION data.shout(text) FROM PUBLIC",
                 "GRANT EXECUTE ON FUNCTION data.shout(text) TO geolens_reader",
-                "CREATE SERVER guide_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
-                "CREATE USER MAPPING FOR geolens_reader SERVER guide_srv "
-                "OPTIONS (user 'remote', password 'placeholder')",
             )
             print("before ", sql(SRC, STATE))
             done = in_db_container(
@@ -569,17 +605,7 @@ jobs:
             print("restored", usage, select, _execute, proacl, options)
             assert proacl is None and not select
             assert "placeholder" in options
-            subprocess.run(
-                ["docker", "cp", "../scripts/lib/configure-runtime-db-role.sh",
-                 "test-postgres:/tmp/configure"], check=True,
-            )
-            env = dict(POSTGRES_USER="geolens", POSTGRES_DB=DST, POSTGRES_PASSWORD="geolens_test")
-            if runtime:
-                env |= dict(
-                    GEOLENS_RUNTIME_DB_ROLE=runtime,
-                    GEOLENS_RUNTIME_DB_PASSWORD="placeholder-placeholder-placeholder-0",
-                )
-            reconciled = in_db_container("bash /tmp/configure", **env)
+            reconciled = reconcile(DST, runtime)
             ((usage, select, execute, proacl, options),) = sql(DST, STATE)
             print("RECONCILED", repr(runtime), reconciled.returncode, usage, select, execute, proacl)
             assert reconciled.returncode == 0
