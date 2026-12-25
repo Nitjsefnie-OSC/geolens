@@ -226,7 +226,7 @@ jobs:
 
         _DOC = (repo_root(__file__) / "UPGRADING.md").read_text()
         _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n## ")[0]
-        _LIST, _MARK, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
+        _LIST, _MARK, _CONNECT, _HAVE, _DROP, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
 
 
         async def _outcome(client, dataset, fmt, **kw):
@@ -503,8 +503,9 @@ jobs:
         cat > /tmp/test_zz_restore.py <<'RESTORE'
         """Probe: what a dump with the backup flags and a restore keep of the guide's steps."""
 
-        import os
+        import re
         import subprocess
+        from pathlib import Path
 
         import psycopg
         import pytest
@@ -540,11 +541,17 @@ jobs:
         )
 
 
-        MARK = "SELECT shobj_description('geolens_reader'::regrole, 'pg_authid')"
-        MAPPING = (
-            "CREATE USER MAPPING FOR geolens_reader SERVER guide_srv "
-            "OPTIONS (user 'remote', password 'placeholder')"
+        SECTION = Path("../UPGRADING.md").read_text().split("## Exports read as geolens_reader\n")[1]
+        LIST, MARK, CONNECT, HAVE, DROP, MAP, GRANT, CHECK = re.findall(
+            r"```sql\n(.*?)```", SECTION.split("\n## ")[0], re.S
         )
+        MAPPING = (
+            MAP.replace("<server>", "guide_srv")
+            .replace("<remote user>", "remote")
+            .replace("<remote password>", "placeholder")
+        )
+        DROP = DROP.replace("<server>", "guide_srv")
+        GRANT = GRANT.replace("<schema>.<function>(<argument types>)", "data.guide_f(text)")
         SERVER = (
             "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
             "DROP SERVER IF EXISTS guide_srv CASCADE",
@@ -566,17 +573,62 @@ jobs:
             return in_db_container("bash /tmp/configure", **env)
 
 
-        def test_a_mapping_blocks_the_reconciler_only_on_an_unmarked_role():
-            sql(SRC, *SERVER)
+        def as_login(db, login, statement):
+            conninfo = f"host=localhost user={login} password=guide-placeholder dbname={db}"
+            with psycopg.connect(conninfo, autocommit=True) as conn:
+                cur = conn.execute(statement)
+                return cur.fetchall() if cur.description else None
+
+
+        @pytest.fixture(scope="module", autouse=True)
+        def logins():
+            for login in ("guide_tiles", "guide_other", "guide_owner"):
+                sql(SRC, f"CREATE ROLE {login} LOGIN PASSWORD 'guide-placeholder'")
+
+
+        def test_the_steps_mark_a_role_that_already_has_a_mapping():
+            sql(SRC, *SERVER, MAPPING)
             assert sql(SRC, MARK) == [(None,)]
-            sql(SRC, MAPPING)
             refused = reconcile(SRC)
             assert refused.returncode != 0 and "not safe to adopt" in refused.stderr
-            sql(SRC, "DROP USER MAPPING FOR geolens_reader SERVER guide_srv")
+            # Step 1, step 2, step 3, then the mapping again.
+            sql(SRC, CONNECT.replace("<database>", SRC).replace("<login>", "guide_tiles"))
+            assert sql(SRC, HAVE) == [("guide_srv", ["user=remote", "password=placeholder"])]
+            sql(SRC, DROP)
+            assert sql(SRC, HAVE) == []
             assert reconcile(SRC).returncode == 0
             assert sql(SRC, MARK) == [("geolens-managed-reader-role:v1",)]
             sql(SRC, MAPPING)
             assert reconcile(SRC).returncode == 0
+            assert as_login(SRC, "guide_tiles", "SELECT 1") == [(1,)]
+            with pytest.raises(psycopg.OperationalError, match="CONNECT"):
+                as_login(SRC, "guide_other", "SELECT 1")
+
+
+        def test_the_owners_can_run_the_statements_without_a_superuser():
+            sql(
+                SRC, *SERVER,
+                CONNECT.replace("<database>", SRC).replace("<login>", "guide_owner"),
+                "ALTER SERVER guide_srv OWNER TO guide_owner",
+                "CREATE FUNCTION data.guide_f(t text) RETURNS text LANGUAGE sql AS 'SELECT t'",
+                "REVOKE ALL ON FUNCTION data.guide_f(text) FROM PUBLIC",
+                "GRANT USAGE ON SCHEMA data TO guide_owner",
+                "ALTER FUNCTION data.guide_f(text) OWNER TO guide_owner",
+                f"DROP DATABASE IF EXISTS {DST} WITH (FORCE)",
+                f"CREATE DATABASE {DST} OWNER guide_owner",
+            )
+            as_login(SRC, "guide_owner", MAPPING)
+            assert as_login(SRC, "guide_owner", MARK) == [("geolens-managed-reader-role:v1",)]
+            assert as_login(SRC, "guide_owner", HAVE) == [("guide_srv", None)]
+            assert as_login(SRC, "guide_owner", LIST) == []
+            as_login(SRC, "guide_owner", GRANT)
+            assert sql(SRC, "SELECT has_function_privilege('geolens_reader', 'data.guide_f(text)', 'EXECUTE')") == [(True,)]
+            as_login(DST, "guide_owner", CONNECT.replace("<database>", DST).replace("<login>", "guide_other"))
+            as_login(SRC, "guide_owner", DROP)
+            assert as_login(SRC, "guide_owner", LIST) == []
+            # The grant outlives another reconciliation, so it can be made before an upgrade.
+            assert reconcile(SRC).returncode == 0
+            assert sql(SRC, "SELECT has_function_privilege('geolens_reader', 'data.guide_f(text)', 'EXECUTE')") == [(True,)]
 
 
         @pytest.mark.parametrize("runtime", ["", "guide_app"])
