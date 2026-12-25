@@ -367,6 +367,7 @@ jobs:
         async def test_the_check_names_a_policy(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
             db = test_db_session
             dataset, table = await make_layer(owner=login, extra="")
+            dataset = SimpleNamespace(id=dataset.id)  # the rollback below expires the row
             await _run(
                 db,
                 f"ALTER TABLE data.{table} ENABLE ROW LEVEL SECURITY",
