@@ -352,6 +352,36 @@ jobs:
                 await _run(db, "DROP FUNCTION data.shout(text) CASCADE")
 
 
+        async def test_function_reading_another_table(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
+            db = test_db_session
+            await _run(
+                db,
+                "CREATE SCHEMA guide_other",
+                "CREATE TABLE guide_other.words (w text)",
+                "INSERT INTO guide_other.words VALUES ('found')",
+                f"GRANT USAGE ON SCHEMA guide_other TO {login.name}",
+                f"GRANT SELECT ON guide_other.words TO {login.name}",
+                "CREATE FUNCTION data.lookup() RETURNS text LANGUAGE plpgsql AS "
+                "$$ BEGIN RETURN (SELECT w FROM guide_other.words); END $$",
+            )
+            dataset, _table = await make_layer(owner=login, extra="data.lookup() AS word")
+            try:
+                got = await _outcome(client, dataset, "geojson")
+                print("invoker function", login.name, got)
+                assert not hasattr(got, "content")
+                await _run(
+                    db,
+                    "GRANT USAGE ON SCHEMA guide_other TO geolens_reader",
+                    "GRANT SELECT ON guide_other.words TO geolens_reader",
+                )
+                got = await _outcome(client, dataset, "geojson")
+                words = {f["properties"]["word"] for f in _features("geojson", got.content, tmp_path)}
+                assert words == {"found"}
+            finally:
+                await db.rollback()
+                await _run(db, "DROP FUNCTION data.lookup() CASCADE", "DROP SCHEMA guide_other CASCADE")
+
+
         @pytest.mark.parametrize("fmt", ["gpkg", "fgb", "geojson"])
         async def test_layer_metadata(client, superuser, make_layer, test_db_session, fmt):  # noqa: F811
             db = test_db_session
@@ -440,6 +470,8 @@ jobs:
             ("selection.py", "                    as_reader = await reader_can_create_views(db)", "                    await reader_can_create_views(db)", "without_temporary"),
             ("selection.py", "as_reader=as_reader\n        ):\n            return await export_parquet(", "as_reader=False\n        ):\n            return await export_parquet(", "every_format and parquet"),
             ("selection.py", "schema=schema, as_reader=as_reader\n            ):\n                kml_repair", "schema=schema, as_reader=False\n            ):\n                kml_repair", "repaired_kml"),
+            ("reader.py", "for statement in READER_SETTINGS:", "for statement in READER_SETTINGS[:1]:", "after_the_geoparquet_plan"),
+            ("reader.py", "if as_reader is False or is_multi_tenant():", "if as_reader is False:", "never_tries_the_shared_reader"),
         ]
         survived = 0
         for name, old, new, pick in CASES:
@@ -450,7 +482,7 @@ jobs:
             try:
                 run = subprocess.run(
                     [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "no:cacheprovider", "--tb=line",
-                     "tests/test_export_reader_role.py", "-k", pick],
+                     "tests/test_export_reader_role.py", "tests/test_export_selection.py", "-k", pick],
                     capture_output=True, text=True,
                 )
             finally:
@@ -465,6 +497,98 @@ jobs:
         sys.exit(1 if survived else 0)
         BITE
         uv run python /tmp/bite.py
+    - name: What a backup and a restore keep of the guide's steps
+      if: always() && matrix.leg == 'head'
+      run: |
+        cat > /tmp/test_zz_restore.py <<'RESTORE'
+        """Probe: what a dump with the backup flags and a restore keep of the guide's steps."""
+
+        import os
+        import subprocess
+
+        import psycopg
+        import pytest
+
+        # The probe job ran the migrations in this database.
+        SRC, DST = "postgres", "guide_dst"
+        BASE = "host=localhost user=geolens password=geolens_test dbname="
+
+
+        def sql(db, *statements):
+            with psycopg.connect(BASE + db, autocommit=True) as conn:
+                for statement in statements:
+                    cur = conn.execute(statement)
+                return cur.fetchall() if cur.description else None
+
+
+        def in_db_container(command, **env):
+            args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
+            run = subprocess.run(
+                ["docker", "exec", *args, "test-postgres", "bash", "-c", command],
+                capture_output=True, text=True,
+            )
+            print("$", command, "->", run.returncode, run.stdout[-1500:], run.stderr[-3000:])
+            return run
+
+
+        STATE = (
+            "SELECT has_schema_privilege('geolens_reader', 'data', 'USAGE'), "
+            "has_table_privilege('geolens_reader', 'data.plain', 'SELECT'), "
+            "has_function_privilege('geolens_reader', 'data.shout(text)', 'EXECUTE'), "
+            "(SELECT proacl::text FROM pg_proc WHERE proname = 'shout'), "
+            "(SELECT umoptions::text FROM pg_user_mappings WHERE usename = 'geolens_reader')"
+        )
+
+
+        @pytest.mark.parametrize("runtime", ["", "guide_app"])
+        def test_restore(runtime):
+            sql(SRC, f"DROP DATABASE IF EXISTS {DST} WITH (FORCE)", f"CREATE DATABASE {DST}")
+            sql(
+                SRC,
+                "DROP SERVER IF EXISTS guide_srv CASCADE",
+                "DROP TABLE IF EXISTS data.plain",
+                "DROP FUNCTION IF EXISTS data.shout(text)",
+                "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+                "CREATE TABLE data.plain (gid int)",
+                "GRANT USAGE ON SCHEMA data TO geolens_reader",
+                "GRANT SELECT ON data.plain TO geolens_reader",
+                "CREATE FUNCTION data.shout(t text) RETURNS text LANGUAGE sql AS 'SELECT upper(t)'",
+                "REVOKE ALL ON FUNCTION data.shout(text) FROM PUBLIC",
+                "GRANT EXECUTE ON FUNCTION data.shout(text) TO geolens_reader",
+                "CREATE SERVER guide_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'x')",
+                "CREATE USER MAPPING FOR geolens_reader SERVER guide_srv "
+                "OPTIONS (user 'remote', password 'placeholder')",
+            )
+            print("before ", sql(SRC, STATE))
+            done = in_db_container(
+                f"pg_dump -U geolens -d {SRC} -Fc --no-owner --no-acl -f /tmp/g.dump && "
+                f"pg_restore -U geolens -d {DST} --clean --if-exists --no-owner /tmp/g.dump"
+            )
+            assert done.returncode == 0
+            ((usage, select, _execute, proacl, options),) = sql(DST, STATE)
+            print("restored", usage, select, _execute, proacl, options)
+            assert proacl is None and not select
+            assert "placeholder" in options
+            subprocess.run(
+                ["docker", "cp", "../scripts/lib/configure-runtime-db-role.sh",
+                 "test-postgres:/tmp/configure"], check=True,
+            )
+            env = dict(POSTGRES_USER="geolens", POSTGRES_DB=DST, POSTGRES_PASSWORD="geolens_test")
+            if runtime:
+                env |= dict(
+                    GEOLENS_RUNTIME_DB_ROLE=runtime,
+                    GEOLENS_RUNTIME_DB_PASSWORD="placeholder-placeholder-placeholder-0",
+                )
+            reconciled = in_db_container("bash /tmp/configure", **env)
+            ((usage, select, execute, proacl, options),) = sql(DST, STATE)
+            print("RECONCILED", repr(runtime), reconciled.returncode, usage, select, execute, proacl)
+            assert reconciled.returncode == 0
+            assert usage and select
+            # The dedicated login's reconciler closes data functions to everyone else.
+            assert execute is (not runtime)
+            assert "placeholder" in options
+        RESTORE
+        uv run pytest -v -s --noconftest -p no:cacheprovider --rootdir /tmp -c /dev/null /tmp/test_zz_restore.py
     - name: Export tests on Debian's GDAL, which the images ship
       if: matrix.leg == 'head-debian-gdal'
       working-directory: .
