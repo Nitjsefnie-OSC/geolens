@@ -177,7 +177,7 @@ jobs:
           chmod -R a+rwX "/tmp/pgb-$port"
           docker run -d --name "pgb-$port" --network host \
             -v "/tmp/pgb-$port:/etc/pgbouncer" "edoburu/pgbouncer:$tag"
-          docker run --rm --entrypoint pgbouncer "edoburu/pgbouncer:$tag" --version | head -1
+          docker run --rm --entrypoint pgbouncer "edoburu/pgbouncer:$tag" --version
         done
         sleep 3
         for port in 6432 6433; do
