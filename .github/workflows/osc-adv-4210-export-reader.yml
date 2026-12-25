@@ -1,0 +1,431 @@
+# Probe for branch 4210-export-reader-role: the export tests against the base
+# application code (red) and against the head (green), on two GDAL versions,
+# through two PgBouncer versions, and the upgrade guide's SQL.
+name: OSC probe export reader role
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+      base_ref:
+        description: 'Commit whose backend/app the red leg runs'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  export-reader:
+    name: Export reader (${{ matrix.leg }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [base-app, head, head-debian-gdal]
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      GEOLENS_REQUIRE_TEST_DB: '1'
+      POSTGRES_USER: geolens
+      POSTGRES_PASSWORD: geolens_test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: postgres
+      JWT_SECRET_KEY: test-secret-key-for-ci-padding-32chars
+      GEOLENS_ADMIN_USERNAME: admin
+      GEOLENS_ADMIN_PASSWORD: geolens-ci-admin-password
+      PYTHONPATH: .
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - name: Put the base application code under the new tests
+      if: matrix.leg == 'base-app'
+      working-directory: .
+      run: |
+        set -euo pipefail
+        git rm -r -q backend/app
+        git checkout -q "${{ inputs.base_ref }}" -- backend/app
+        git status --short | head -20
+    - name: Start PostgreSQL with PostGIS + pgvector
+      working-directory: .
+      timeout-minutes: 10
+      run: |
+        # The base-image pull inside `docker build` can hit a
+        # transient Docker Hub token-fetch reset ("failed to fetch oauth
+        # token: ... connection reset by peer"), which would evict an
+        # otherwise-clean queue entry. Retry the whole build, since that is
+        # where the pull happens.
+        for attempt in 1 2 3 4 5; do
+        docker build -t geolens-test-db -f - . <<'DOCKERFILE' && break
+        FROM postgis/postgis:18-3.6
+        RUN apt-get update \
+            && apt-get install -y --no-install-recommends postgresql-18-pgvector \
+            && rm -rf /var/lib/apt/lists/*
+        DOCKERFILE
+        [ "$attempt" -eq 5 ] && exit 1
+        echo "docker build failed (attempt $attempt/5), retrying in 10s..."
+        sleep 10
+        done
+        docker run -d --name test-postgres \
+          -e POSTGRES_DB=postgres \
+          -e POSTGRES_USER=geolens \
+          -e POSTGRES_PASSWORD=geolens_test \
+          -p 5432:5432 \
+          geolens-test-db
+        for i in $(seq 1 30); do
+          if docker exec test-postgres pg_isready -U geolens -d postgres >/dev/null 2>&1; then
+            echo "PostgreSQL is ready"
+            break
+          fi
+          echo "Waiting for PostgreSQL... ($i/30)"
+          sleep 2
+        done
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        version: 0.10.2
+        enable-cache: true
+        cache-dependency-glob: backend/uv.lock
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.14'
+    - name: Install system dependencies
+      timeout-minutes: 16
+      run: |
+        for i in 1 2 3; do
+          sudo timeout -k 10 90 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+            && sudo timeout -k 10 150 apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y gdal-bin xmlsec1 \
+            && break
+          echo "apt attempt $i failed"
+          [ "$i" = 3 ] && exit 1
+          # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+          sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+          sudo pkill -TERM -x apt-get || true
+          sudo pkill -TERM -x dpkg || true
+          sleep 5
+          sudo pkill -KILL -x apt-get || true
+          sudo pkill -KILL -x dpkg || true
+          for _ in 1 2 3 4 5; do
+            pgrep -x apt-get >/dev/null || pgrep -x dpkg >/dev/null || break
+            sleep 2
+          done
+          sudo timeout -k 10 30 dpkg --configure -a || true
+          sleep 10
+        done
+    - name: Install Python dependencies
+      run: uv sync --locked --dev
+    - name: Set up database extensions, roles, and schemas
+      run: |
+        PGPASSWORD=geolens_test psql -h localhost -U geolens -d postgres -c "
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_trgm;
+          CREATE EXTENSION IF NOT EXISTS vector;
+          CREATE EXTENSION IF NOT EXISTS unaccent;
+          CREATE SCHEMA IF NOT EXISTS catalog;
+          CREATE SCHEMA IF NOT EXISTS data;
+          ALTER DATABASE postgres SET search_path TO catalog, data, public;
+          DO \$\$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'geolens_reader') THEN
+              CREATE ROLE geolens_reader NOLOGIN;
+            END IF;
+          END \$\$;
+          GRANT USAGE ON SCHEMA data TO geolens_reader;
+          ALTER DEFAULT PRIVILEGES IN SCHEMA data GRANT SELECT ON TABLES TO geolens_reader;
+        "
+    - name: Run migrations
+      run: uv run alembic upgrade heads
+    - name: Start two transaction-mode PgBouncers, one server connection each
+      working-directory: .
+      run: |
+        set -euo pipefail
+        for spec in "6432 1.20.1-p0" "6433 v1.26.2-p0"; do
+          read -r port tag <<< "$spec"
+          mkdir -p "/tmp/pgb-$port"
+          cat > "/tmp/pgb-$port/pgbouncer.ini" <<INI
+        [databases]
+        * = host=127.0.0.1 port=5432 user=geolens password=geolens_test
+        [pgbouncer]
+        listen_addr = 127.0.0.1
+        listen_port = $port
+        unix_socket_dir =
+        auth_type = any
+        pool_mode = transaction
+        default_pool_size = 1
+        log_pooler_errors = 1
+        INI
+          sed -i 's/^        //' "/tmp/pgb-$port/pgbouncer.ini"
+          touch "/tmp/pgb-$port/userlist.txt"
+          chmod -R a+rwX "/tmp/pgb-$port"
+          docker run -d --name "pgb-$port" --network host \
+            -v "/tmp/pgb-$port:/etc/pgbouncer" "edoburu/pgbouncer:$tag"
+          docker run --rm --entrypoint pgbouncer "edoburu/pgbouncer:$tag" --version | head -1
+        done
+        sleep 3
+        for port in 6432 6433; do
+          PGPASSWORD=geolens_test psql -h 127.0.0.1 -p $port -U geolens -d postgres -c "SELECT current_user" \
+            || { docker logs "pgb-$port"; exit 1; }
+        done
+    - name: Versions
+      run: |
+        ogr2ogr --version
+        PGPASSWORD=geolens_test psql -h localhost -U geolens -d postgres -tAc "SELECT version(), postgis_full_version()"
+    - name: Add the upgrade guide probe
+      if: matrix.leg == 'head'
+      run: |
+        cat > tests/test_zz_operator_steps.py <<'PROBE'
+        """Probe: every SQL statement of the upgrade guide section works as written."""
+
+        import re
+
+        import pytest
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        from app.core.db.sqlstate import sqlstate
+        from tests.factories import create_dataset, get_user_id
+        from tests.repo_paths import repo_root
+        from tests.test_export_reader_role import (  # noqa: F401
+            _FALLBACK_ROWS,
+            _export,
+            _failed_checks,
+            _features,
+            _run,
+            app_login,
+            login,
+            make_layer,
+            superuser,
+        )
+        from structlog.testing import capture_logs
+
+        pytestmark = [pytest.mark.anyio, pytest.mark.requires_ogr2ogr]
+
+        _DOC = (repo_root(__file__) / "UPGRADING.md").read_text()
+        _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n## ")[0]
+        _LIST, _MAP, _GRANT, _CHECK = re.findall(r"```sql\n(.*?)```", _SECTION, re.S)
+
+
+        async def _outcome(client, dataset, fmt, **kw):
+            try:
+                resp = await _export(client, dataset, fmt, **kw)
+            except DBAPIError as exc:
+                return sqlstate(exc)
+            return resp if resp.status_code == 200 else resp.status_code
+
+
+        async def test_foreign_table(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
+            db = test_db_session
+            _d, table = await make_layer(_FALLBACK_ROWS, owner=login, extra="")
+            host = await db.scalar(text("SELECT host(inet_server_addr())"))
+            assert not host.startswith("127."), host
+            su = login.url
+            from sqlalchemy import make_url
+            from app.core.config import settings
+
+            admin = make_url(settings.test_database_url)
+            server = f"srv_{table}"
+            foreign = f"{table}_ft"
+            await _run(
+                db,
+                "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+                f"CREATE SERVER {server} FOREIGN DATA WRAPPER postgres_fdw OPTIONS "
+                f"(host '{host}', port '5432', dbname '{admin.database}', use_remote_estimate 'true')",
+                f"CREATE USER MAPPING FOR {login.name} SERVER {server} "
+                f"OPTIONS (user '{admin.username}', password '{admin.password}')",
+                f"CREATE FOREIGN TABLE data.{foreign} (gid integer, name varchar, "
+                "geom geometry(MultiPolygon, 4326), geom_4326 geometry(MultiPolygon, 4326)) "
+                f"SERVER {server} OPTIONS (schema_name 'data', table_name '{table}')",
+                f"ALTER FOREIGN TABLE data.{foreign} OWNER TO {login.name}",
+                f"CREATE VIEW data.{foreign}_v AS SELECT * FROM data.{foreign}",
+                f"ALTER VIEW data.{foreign}_v OWNER TO {login.name}",
+            )
+            admin_id = await get_user_id(db, "admin")
+            dataset = await create_dataset(
+                db, created_by=admin_id, table_name=foreign, source_format=None, feature_count=3
+            )
+            over = await create_dataset(
+                db, created_by=admin_id, table_name=f"{foreign}_v", source_format=None, feature_count=3
+            )
+            try:
+                for fmt in ("geojson", "parquet", "kml"):
+                    with capture_logs() as logs:
+                        got = await _outcome(client, dataset, fmt)
+                    print("unmapped", login.name, fmt, got, _failed_checks(logs))
+                    assert not hasattr(got, "content")
+                    got = await _outcome(client, dataset, fmt, where="name = 'alpha'")
+                    print("unmapped filtered", fmt, got)
+                    assert got != 400 and not hasattr(got, "content")
+                    got = await _outcome(client, over, fmt)
+                    assert len(_features(fmt, got.content, tmp_path)) == 3
+                listed = (await db.execute(text(_LIST))).all()
+                await db.commit()
+                print("listed", listed)
+                assert [(str(r[0]), r[1]) for r in listed if r[1] == server]
+                await _run(
+                    db,
+                    _MAP.replace("<server>", server)
+                    .replace("<remote user>", admin.username)
+                    .replace("<remote password>", admin.password),
+                )
+                assert not [r for r in (await db.execute(text(_LIST))).all() if r[1] == server]
+                await db.commit()
+                for fmt in ("geojson", "parquet", "kml", "gpkg"):
+                    for where in (None, "name = 'alpha'"):
+                        with capture_logs() as logs:
+                            got = await _outcome(client, dataset, fmt, where=where)
+                        assert len(_features(fmt, got.content, tmp_path)) == (1 if where else 3)
+                        assert _failed_checks(logs) == []
+            finally:
+                await db.rollback()
+                await _run(db, f"DROP SERVER {server} CASCADE")
+
+
+        async def test_restricted_function(client, login, make_layer, test_db_session, tmp_path):  # noqa: F811
+            db = test_db_session
+            await _run(
+                db,
+                "CREATE OR REPLACE FUNCTION data.shout(t text) RETURNS text LANGUAGE plpgsql AS "
+                "$$ BEGIN RETURN upper(t); END $$",
+                "REVOKE ALL ON FUNCTION data.shout(text) FROM PUBLIC",
+                f"GRANT EXECUTE ON FUNCTION data.shout(text) TO {login.name}",
+            )
+            dataset, _table = await make_layer(
+                _FALLBACK_ROWS, owner=login, extra="data.shout(t.name) AS loud"
+            )
+            check = _CHECK.replace("<table>", dataset.table_name).split(";")[1:3]
+
+            async def _read_as_documented():
+                try:
+                    for statement in check:
+                        await db.execute(text(statement))
+                    return "ok"
+                except DBAPIError as exc:
+                    return sqlstate(exc)
+                finally:
+                    await db.rollback()
+
+            try:
+                assert await _read_as_documented() == "42501"
+                for fmt in ("geojson", "parquet", "kml"):
+                    with capture_logs() as logs:
+                        got = await _outcome(client, dataset, fmt)
+                    print("restricted", login.name, fmt, got, _failed_checks(logs))
+                    assert not hasattr(got, "content")
+                await _run(
+                    db,
+                    _GRANT.replace("<schema>.<function>(<argument types>)", "data.shout(text)"),
+                )
+                assert await _read_as_documented() == "ok"
+                for fmt in ("geojson", "parquet", "kml"):
+                    got = await _outcome(client, dataset, fmt)
+                    names = {
+                        f["properties"]["loud"] for f in _features(fmt, got.content, tmp_path)
+                    }
+                    assert names == {"ALPHA", "BETA", "BOWTIE"}
+            finally:
+                await db.rollback()
+                await _run(db, "DROP FUNCTION data.shout(text) CASCADE")
+
+
+        @pytest.mark.parametrize("fmt", ["gpkg", "fgb", "geojson"])
+        async def test_layer_metadata(client, superuser, make_layer, test_db_session, fmt):  # noqa: F811
+            db = test_db_session
+            dataset, table = await make_layer(owner=superuser, extra="")
+            await _run(
+                db,
+                "CREATE SCHEMA ogr_system_tables",
+                "CREATE TABLE ogr_system_tables.metadata (id serial, schema_name text NOT NULL, "
+                "table_name text NOT NULL, metadata text, UNIQUE (schema_name, table_name))",
+                "INSERT INTO ogr_system_tables.metadata (schema_name, table_name, metadata) VALUES "
+                f"('data', '{table}', '<GDALMetadata><Metadata><MDI key=\"OLDKEY\">oldvalue</MDI>"
+                "</Metadata></GDALMetadata>')",
+            )
+            try:
+                got = await _outcome(client, dataset, fmt)
+                as_reader = b"oldvalue" in got.content
+                fallback, _t = dataset, None
+                await _run(db, f"REVOKE SELECT ON data.{table} FROM geolens_reader")
+                await _run(
+                    db,
+                    f"UPDATE catalog.datasets SET tile_cache_version = tile_cache_version + 1 "
+                    f"WHERE id = '{dataset.id}'",
+                )
+                got = await _outcome(client, dataset, fmt)
+                print("metadata", fmt, "reader", as_reader, "login", b"oldvalue" in got.content)
+                assert as_reader is False
+            finally:
+                await db.rollback()
+                await _run(db, "DROP SCHEMA ogr_system_tables CASCADE")
+        PROBE
+    - name: New and changed tests
+      if: matrix.leg != 'head-debian-gdal'
+      run: |
+        uv run pytest -v -n 4 -p no:cacheprovider --tb=short \
+          tests/test_export_reader_role.py tests/test_export_selection.py \
+          tests/test_export_request_budget.py tests/test_export_where_type_error.py
+    - name: Through PgBouncer 1.20
+      if: always() && matrix.leg != 'head-debian-gdal'
+      env:
+        GEOLENS_TEST_PGBOUNCER_PORT: '6432'
+      run: uv run pytest -v -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k PgBouncer
+    - name: Through the newest PgBouncer
+      if: always() && matrix.leg == 'head'
+      env:
+        GEOLENS_TEST_PGBOUNCER_PORT: '6433'
+      run: uv run pytest -v -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k PgBouncer
+    - name: The upgrade guide's SQL
+      if: always() && matrix.leg == 'head'
+      run: uv run pytest -v -p no:cacheprovider --tb=short -rP tests/test_zz_operator_steps.py
+    - name: Neighbouring tests
+      if: always() && matrix.leg == 'head'
+      run: |
+        rm -f tests/test_zz_operator_steps.py
+        uv run pytest -q -n 4 -p no:cacheprovider --tb=short -rs $(ls tests/test_export*.py | grep -v test_export_reader_role) \
+          tests/test_staging_runtime.py tests/test_ogr_pg_password_echo.py tests/test_tenant_ingest_export_routing.py \
+          tests/test_tenant_data_role_binding.py tests/test_tile_reader_role_per_transaction.py \
+          tests/test_cors_header_key_lane.py tests/test_geometry_dimension_roundtrip.py tests/test_metadata_roundtrip.py \
+          tests/test_read_audit_before_bytes.py tests/test_record_type_refusals.py tests/test_api_key_scope_875.py \
+          tests/test_dp_single_tenant_byte_identical.py tests/test_iso_single_tenant_byte_identical.py \
+          tests/test_layering.py tests/test_rule2_structural.py tests/test_read_snapshot_structural.py
+    - name: Export tests on Debian's GDAL, which the images ship
+      if: matrix.leg == 'head-debian-gdal'
+      working-directory: .
+      run: |
+        docker run --rm --network host -v "$PWD:/w" -w /w/backend \
+          -e GEOLENS_REQUIRE_TEST_DB -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_HOST \
+          -e POSTGRES_PORT -e POSTGRES_DB -e JWT_SECRET_KEY -e GEOLENS_ADMIN_USERNAME \
+          -e GEOLENS_ADMIN_PASSWORD -e PYTHONPATH -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+          -e GEOLENS_TEST_PGBOUNCER_PORT=6432 \
+          python:3.14-trixie bash -euc '
+            apt-get update -qq && apt-get install -y -qq gdal-bin git >/dev/null
+            git config --global --add safe.directory /w
+            ogr2ogr --version
+            pip install -q uv==0.10.2
+            uv sync --locked --dev -q
+            uv run pytest -v -n 3 -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k "not PgBouncer" || rc=1
+            uv run pytest -v -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k PgBouncer || rc=1
+            uv run pytest -q -n 3 -p no:cacheprovider --tb=short tests/test_export_kml.py tests/test_export_fgb_empty_geometry.py tests/test_export_text_formats.py tests/test_export_antimeridian.py || rc=1
+            exit ${rc:-0}'
+    - name: Pooler logs
+      if: always()
+      run: |
+        docker logs pgb-6432 2>&1 | grep -i -E "error|unsupported|warning" | sort | uniq -c | sort -rn | head -20 || true
+        docker logs pgb-6433 2>&1 | grep -i -E "error|unsupported|warning" | sort | uniq -c | sort -rn | head -20 || true
