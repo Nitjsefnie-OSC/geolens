@@ -14,6 +14,11 @@ on:
         description: 'Commit whose backend/app the red leg runs'
         required: true
         type: string
+      legs:
+        description: 'JSON array: base-app, head, head-debian-gdal, guide'
+        default: '["base-app", "head", "head-debian-gdal"]'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [base-app, head, head-debian-gdal]
+        leg: ${{ fromJSON(inputs.legs) }}
     defaults:
       run:
         working-directory: backend
@@ -189,12 +194,13 @@ jobs:
         ogr2ogr --version
         PGPASSWORD=geolens_test psql -h localhost -U geolens -d postgres -tAc "SELECT version(), postgis_full_version()"
     - name: Add the upgrade guide probe
-      if: matrix.leg == 'head'
+      if: matrix.leg == 'head' || matrix.leg == 'guide'
       run: |
         cat > tests/test_zz_operator_steps.py <<'PROBE'
         """Probe: every SQL statement of the upgrade guide section works as written."""
 
         import re
+        from types import SimpleNamespace
 
         import pytest
         from sqlalchemy import text
@@ -310,6 +316,7 @@ jobs:
             dataset, _table = await make_layer(
                 _FALLBACK_ROWS, owner=login, extra="data.shout(t.name) AS loud"
             )
+            dataset = SimpleNamespace(id=dataset.id, table_name=dataset.table_name)
             check = _CHECK.replace("<table>", dataset.table_name).split(";")[1:3]
 
             async def _read_as_documented():
@@ -356,12 +363,15 @@ jobs:
                 "table_name text NOT NULL, metadata text, UNIQUE (schema_name, table_name))",
                 "INSERT INTO ogr_system_tables.metadata (schema_name, table_name, metadata) VALUES "
                 f"('data', '{table}', '<GDALMetadata><Metadata><MDI key=\"OLDKEY\">oldvalue</MDI>"
+                '</Metadata><Metadata domain="NATIVE_DATA">'
+                '<MDI key="NATIVE_DATA">{ "type": "FeatureCollection", "oldkey": "oldvalue" }</MDI>'
+                '<MDI key="NATIVE_MEDIA_TYPE">application/vnd.geo+json</MDI>'
                 "</Metadata></GDALMetadata>')",
+                f"COMMENT ON TABLE data.{table} IS 'a comment'",
             )
             try:
                 got = await _outcome(client, dataset, fmt)
                 as_reader = b"oldvalue" in got.content
-                fallback, _t = dataset, None
                 await _run(db, f"REVOKE SELECT ON data.{table} FROM geolens_reader")
                 await _run(
                     db,
@@ -371,6 +381,7 @@ jobs:
                 got = await _outcome(client, dataset, fmt)
                 print("metadata", fmt, "reader", as_reader, "login", b"oldvalue" in got.content)
                 assert as_reader is False
+                assert b"oldvalue" in got.content
             finally:
                 await db.rollback()
                 await _run(db, "DROP SCHEMA ogr_system_tables CASCADE")
@@ -378,7 +389,7 @@ jobs:
     - name: New and changed tests
       if: matrix.leg != 'head-debian-gdal'
       run: |
-        uv run pytest -v -n 4 -p no:cacheprovider --tb=short \
+        timeout 1200 uv run pytest -v -n 4 -p no:cacheprovider --tb=short \
           tests/test_export_reader_role.py tests/test_export_selection.py \
           tests/test_export_request_budget.py tests/test_export_where_type_error.py
     - name: Through PgBouncer 1.20
@@ -392,7 +403,7 @@ jobs:
         GEOLENS_TEST_PGBOUNCER_PORT: '6433'
       run: uv run pytest -v -p no:cacheprovider --tb=short tests/test_export_reader_role.py -k PgBouncer
     - name: The upgrade guide's SQL
-      if: always() && matrix.leg == 'head'
+      if: always() && (matrix.leg == 'head' || matrix.leg == 'guide')
       run: uv run pytest -v -p no:cacheprovider --tb=short -rP tests/test_zz_operator_steps.py
     - name: Neighbouring tests
       if: always() && matrix.leg == 'head'
@@ -405,6 +416,55 @@ jobs:
           tests/test_read_audit_before_bytes.py tests/test_record_type_refusals.py tests/test_api_key_scope_875.py \
           tests/test_dp_single_tenant_byte_identical.py tests/test_iso_single_tenant_byte_identical.py \
           tests/test_layering.py tests/test_rule2_structural.py tests/test_read_snapshot_structural.py
+    - name: Each guard has a test that fails without it
+      if: always() && matrix.leg == 'head'
+      run: |
+        cat > /tmp/bite.py <<'BITE'
+        """Remove one guard at a time and expect its test to fail."""
+
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        ROOT = Path("app/processing/export")
+        CASES = [
+            ("ogr.py", "[_KEEP_LAYER_NAME_SQL, *READER_SETTINGS]", "[*READER_SETTINGS]", "keeps_its_name"),
+            ("ogr.py", '        f"SET LOCAL statement_timeout = {int(timeout_seconds * 1000)}",\n', "", "statement_timeout_stops or tenant_export"),
+            ("ogr.py", "            spatial_index=False,\n            as_reader=as_reader,", "            spatial_index=False,", "flatgeobuf_rerun"),
+            ("reader.py", "(_SET_ROLE, _REFUSE_POLICIES)", "(_SET_ROLE,)", "policy_enabled_after"),
+            ("reader.py", '            if found.is_view:\n                await db.execute(plan_view)\n            check = "row_security"', '            check = "row_security"', "missing_grant"),
+            ("reader.py", "            if found.is_view:\n                await db.execute(plan_view)\n            if not found.policies_apply:", "            if not found.policies_apply:", "row_level_security"),
+            ("reader.py", "            if not found.policies_apply:", "            if True:", "row_level_security"),
+            ("reader.py", "        if savepoint.is_active:\n            await savepoint.rollback()", "        pass", "login_is_back"),
+            ("selection.py", "                    as_reader = await reader_can_create_views(db)", "                    await reader_can_create_views(db)", "without_temporary"),
+            ("selection.py", "as_reader=as_reader\n        ):\n            return await export_parquet(", "as_reader=False\n        ):\n            return await export_parquet(", "every_format and parquet"),
+            ("selection.py", "schema=schema, as_reader=as_reader\n            ):\n                kml_repair", "schema=schema, as_reader=False\n            ):\n                kml_repair", "repaired_kml"),
+        ]
+        survived = 0
+        for name, old, new, pick in CASES:
+            path = ROOT / name
+            source = path.read_text()
+            assert source.count(old) == 1, (name, source.count(old), old)
+            path.write_text(source.replace(old, new))
+            try:
+                run = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "no:cacheprovider", "--tb=line",
+                     "tests/test_export_reader_role.py", "-k", pick],
+                    capture_output=True, text=True,
+                )
+            finally:
+                path.write_text(source)
+            tail = [line for line in run.stdout.splitlines() if re.search(r"\d+ (passed|failed)", line)]
+            verdict = "killed" if run.returncode == 1 else f"SURVIVED rc={run.returncode}"
+            survived += run.returncode != 1
+            print(f"BITE {name} [{pick}] {old[:60]!r}: {verdict} | {tail[-1:] or run.stdout[-300:]}", flush=True)
+            for line in run.stdout.splitlines():
+                if line.startswith("FAILED"):
+                    print("   ", line[:230], flush=True)
+        sys.exit(1 if survived else 0)
+        BITE
+        uv run python /tmp/bite.py
     - name: Export tests on Debian's GDAL, which the images ship
       if: matrix.leg == 'head-debian-gdal'
       working-directory: .
