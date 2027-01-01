@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [base-app, head, m-listener, m-hold, m-lift-early, m-lift-none, m-stream, m-mark]
+        leg: [base-app, head, m-listener, m-hold, m-lift-early, m-lift-none, m-stream, m-mark, m-default]
     defaults:
       run:
         working-directory: backend
@@ -89,6 +89,7 @@ jobs:
             "m-lift-early": (R, GUARD, "        await lift_read_deadline(db)\n" + GUARD),
             "m-lift-none": (R, LIFT, ""),
             "m-stream": ("backend/app/standards/ogc/router.py", "current_deadline_ms()", "current_deadline_ms(snapshot=True)"),
+            "m-default": (T, "{timeout_ms or 'DEFAULT'}", "{timeout_ms}"),
             "m-mark": (T, "            and is_snapshot_connection(context.connection)\n", ""),
         }
         path, old, new = plants[sys.argv[1]]
