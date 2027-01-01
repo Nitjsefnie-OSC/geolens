@@ -230,7 +230,7 @@ jobs:
         pytestmark = [pytest.mark.anyio, pytest.mark.requires_ogr2ogr]
 
         _DOC = (repo_root(__file__) / "UPGRADING.md").read_text()
-        _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n## ")[0]
+        _SECTION = _DOC.split("## Exports read as geolens_reader\n")[1].split("\n### ")[0]
         _LIST, _MARK, _CONNECT, _HAVE, _DROP, _MAP, _GRANT, _VIEWS, _CHECK, _COUNT = re.findall(
             r"```sql\n(.*?)```", _SECTION, re.S
         )
@@ -782,7 +782,7 @@ jobs:
 
         SECTION = Path("../UPGRADING.md").read_text().split("## Exports read as geolens_reader\n")[1]
         LIST, MARK, CONNECT, HAVE, DROP, MAP, GRANT, VIEWS, CHECK, COUNT = re.findall(
-            r"```sql\n(.*?)```", SECTION.split("\n## ")[0], re.S
+            r"```sql\n(.*?)```", SECTION.split("\n### ")[0], re.S
         )
         MAPPING = (
             MAP.replace("<server>", "guide_srv")
