@@ -348,19 +348,19 @@ jobs:
           fi
           printf 'checked-out SHA: %s\n' "$checked_out_sha"
 
-      # The 1.38.0 release, before the queue migration: procrastinate
+      # The 1.38.1 release, before the queue migration: procrastinate
       # 3.11.0, schema head 0121_workspace_export_history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: geolens-io/geolens
-          ref: 6f7dbe91cf6e8233313f89955b2d3c35ecea22b8
+          ref: ff1528d359df95db31677e5644872e61afb4bda8
           path: old
           persist-credentials: false
 
       - name: Previous tree
         working-directory: old
         run: |
-          echo "previous (1.38.0, procrastinate 3.11.0): $(git rev-parse HEAD)"
+          echo "previous (1.38.1, procrastinate 3.11.0): $(git rev-parse HEAD)"
 
       # The probe script, from the commit this workflow runs from.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

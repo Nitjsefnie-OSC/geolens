@@ -38,7 +38,7 @@ PERIOD = 0.5
 # procrastinate 3.11 stops its worker on the unique violation that follows.
 # That is true without any migration, so it must not decide this probe.
 OFFSET = {"old": 0.0, "new": PERIOD / 2}
-OLD_TREE = "previous (1.38.0 as prepared, procrastinate 3.11.0)"
+OLD_TREE = "previous (1.38.1 as prepared, procrastinate 3.11.0)"
 OLD_REVISION = "0121_workspace_export_history"
 PROCRASTINATE = {"old": r"3\.11\.0", "new": r"3\.12\.\d+"}
 
